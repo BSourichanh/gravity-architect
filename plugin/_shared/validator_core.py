@@ -115,34 +115,35 @@ def check_utf8_no_bom_lf(
     path: Union[str, Path], label: str, report: Report, *, max_bytes: Optional[int] = None, warn_bytes: Optional[int] = None,
 ) -> Optional[bytes]:
     """Validate UTF-8 without BOM, LF line endings, and optional byte budgets."""
-    cache = getattr(report, "_utf8_cache", None)
+    cache, budget = getattr(report, "_utf8_cache", None), (max_bytes, warn_bytes)
     key = os.path.abspath(os.fspath(path)) if cache is not None else ""
     if cache is not None and key in cache:
-        return cache[key]
-    payload: Optional[bytes] = None
-    if is_symlink_or_junction(p := Path(path)):
-        report.error(f"{label} ne doit pas être un lien symbolique ou une jonction.")
+        entry = cache[key]
+        if not (isinstance(entry, tuple) and len(entry) == 3): return entry
+        payload, raw_len, seen_budgets = entry
+        if raw_len is None or budget in seen_budgets: return payload
+        seen_budgets.add(budget)
     else:
-        try:
-            raw = p.read_bytes()
-        except OSError as exc:
-            report.error(f"{label} illisible : {exc}")
+        payload, raw_len, seen_budgets = None, None, {budget}
+        if is_symlink_or_junction(p := Path(path)):
+            report.error(f"{label} ne doit pas être un lien symbolique ou une jonction.")
         else:
-            payload = raw[len(UTF8_BOM) :] if raw.startswith(UTF8_BOM) else raw
-            if raw.startswith(UTF8_BOM):
-                report.error(f"{label} : BOM UTF-8 interdit (encoder en UTF-8 sans BOM).")
-            if b"\r\n" in raw or b"\r" in raw:
-                report.error(f"{label} : fins de ligne LF requises (CRLF/CR détecté).")
             try:
-                payload.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                report.error(f"{label} : encodage UTF-8 invalide ({exc}).")
-            if max_bytes is not None and len(raw) > max_bytes:
-                report.error(f"{label} dépasse {max_bytes} octets ({len(raw)} octets).")
-            elif warn_bytes is not None and len(raw) > warn_bytes:
-                report.warn(f"{label} dépasse la cible éditoriale de {warn_bytes} octets ({len(raw)} octets).")
-    if cache is not None:
-        cache[key] = payload
+                raw = p.read_bytes()
+            except OSError as exc:
+                report.error(f"{label} illisible : {exc}")
+            else:
+                raw_len, payload = len(raw), (raw[len(UTF8_BOM) :] if raw.startswith(UTF8_BOM) else raw)
+                if raw.startswith(UTF8_BOM): report.error(f"{label} : BOM UTF-8 interdit (encoder en UTF-8 sans BOM).")
+                if b"\r\n" in raw or b"\r" in raw: report.error(f"{label} : fins de ligne LF requises (CRLF/CR détecté).")
+                try:
+                    payload.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    report.error(f"{label} : encodage UTF-8 invalide ({exc}).")
+        if cache is not None: cache[key] = (payload, raw_len, seen_budgets)
+        if raw_len is None: return payload
+    if max_bytes is not None and raw_len > max_bytes: report.error(f"{label} dépasse {max_bytes} octets ({raw_len} octets).")
+    elif warn_bytes is not None and raw_len > warn_bytes: report.warn(f"{label} dépasse la cible éditoriale de {warn_bytes} octets ({raw_len} octets).")
     return payload
 
 def _read_json_checked(path: Path, label: str, report: Report) -> Optional[dict[str, Any]]:
