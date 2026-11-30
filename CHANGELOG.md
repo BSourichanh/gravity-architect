@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Documentation de l'auto-clôture hybride dans `SKILL.md` et `references/workflows-and-hygiene.md` et couverture unitaire dédiée dans `tests/test_architect_auto_close_and_phases.py`.
 
 ### Fixed
+- **[TASK-AUD-03] Fast-path `since_signature` stat-only, isolation `sync_tracking` & `clean_md_field` (`SPEC-AUD-01`):**
+  - Scission du scan `audits/code/` dans `plugin/scripts/dashboard_provider.py` (`_collect_code_audit_entries_ro` stat-only avant comparaison `since_signature == sig`, `_parse_code_audits_ro` uniquement après miss) et remplacement de `sys.stdin.read()` par `_shared.hook_runtime.read_stdin_text(timeout_s=0.5)` dans `main`.
+  - Garde `if gemini_home is None else ""` étendu à `GRAVITY_METRICS_HOME` (`env_mh`) et validation d'`ANTIGRAVITY_CONVERSATION_ID` contre `active_captures.json` (projet courant ou capture sans projet, ou déjà scellé) dans `plugin/scripts/sync_tracking.py`.
+  - Suppression des backticks orphelins résiduels dans `plugin/core/io_utils.py::clean_md_field` pour garantir la parité et l'équilibre des backticks dans `AUTO:START:project-tasks`.
+  - Couverture unitaire dédiée dans `tests/test_dashboard_provider.py`, `tests/test_sync_tracking.py` et `tests/test_architect_auto_close_and_phases.py`.
 - **[TASK-UX-12] Isolation projet/`tempdir` pour auto-clôture `gravity-metrics` (`SPEC-UX-03`):**
   - Suppression du repli singleton cross-projet dans `plugin/scripts/sync_tracking.py::_resolve_metrics_cid` lorsqu'une capture active porte un `project` non vide différent de `workspace_name` (comparaison insensible à la casse, repli limité aux captures sans `project`).
   - Vérification prioritaire du chemin canonique `data/history.jsonl` (avec repli `history.jsonl`) dans `plugin/scripts/sync_tracking.py::_is_cid_sealed`.

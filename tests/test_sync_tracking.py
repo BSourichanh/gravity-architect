@@ -1809,6 +1809,52 @@ class TestSyncTracking(unittest.TestCase):
             self.assertIn("— `CHANGELOG.md`", card_pub)
             self.assertNotIn("../../../repo4/CHANGELOG.md", card_pub)
 
+    def test_metrics_home_isolation_and_env_cid_active_captures_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws, g_home, leaked_store = root / "atelier-iso", root / ".gemini", root / "leaked-metrics"
+            leaked_store.mkdir(parents=True)
+            (leaked_store / "active_captures.json").write_text(
+                json.dumps({"schema_version": 1, "captures": {"cid-leak": {"start_step": 1, "project": ws.name}}}),
+                encoding="utf-8",
+            )
+            cli = g_home / "config" / "plugins" / "gravity-metrics" / "scripts" / "cli.py"
+            cli.parent.mkdir(parents=True, exist_ok=True)
+            log_path = root / "called.json"
+            cli.write_text(
+                f"import json, sys\nfrom pathlib import Path\nPath({str(log_path)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+                encoding="utf-8", newline="\n",
+            )
+            store = g_home / "gravity" / "metrics"
+            store.mkdir(parents=True, exist_ok=True)
+
+            # 1. Explicit gemini_home ignores GRAVITY_METRICS_HOME and GRAVITY_HOME
+            with mock.patch.dict(os.environ, {"GRAVITY_METRICS_HOME": str(leaked_store), "GRAVITY_HOME": str(leaked_store), "ANTIGRAVITY_CONVERSATION_ID": "cid-leak"}, clear=False):
+                self.assertFalse(sync_tracking._maybe_close_gravity_metrics(ws, [{"wip": {"is_dirty": False}}], gemini_home=g_home))
+                self.assertFalse(log_path.exists())
+
+            # 2. Env CID absent from active_captures.json (and unsealed) is rejected
+            (store / "active_captures.json").write_text(
+                json.dumps({"schema_version": 1, "captures": {"cid-other": {"start_step": 1, "project": "other-ws"}, "cid-ours": {"start_step": 1, "project": ws.name}}}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "cid-unknown"}, clear=False):
+                self.assertEqual(sync_tracking._resolve_metrics_cid(store, ws.name), "")
+                self.assertFalse(sync_tracking._maybe_close_gravity_metrics(ws, [{"wip": {"is_dirty": False}}], gemini_home=g_home))
+                self.assertFalse(log_path.exists())
+
+            # 3. Env CID belonging to another project in active_captures.json is rejected
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "cid-other"}, clear=False):
+                self.assertEqual(sync_tracking._resolve_metrics_cid(store, ws.name), "")
+                self.assertFalse(sync_tracking._maybe_close_gravity_metrics(ws, [{"wip": {"is_dirty": False}}], gemini_home=g_home))
+                self.assertFalse(log_path.exists())
+
+            # 4. Env CID matching workspace (case-insensitive) is accepted and archived
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "cid-ours"}, clear=False):
+                self.assertEqual(sync_tracking._resolve_metrics_cid(store, ws.name.upper()), "cid-ours")
+                self.assertTrue(sync_tracking._maybe_close_gravity_metrics(ws, [{"wip": {"is_dirty": False}}], gemini_home=g_home))
+                self.assertEqual(json.loads(log_path.read_text(encoding="utf-8"))[:2], ["archive", "cid-ours"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -165,13 +165,14 @@ def run_sync(
 
 
 def _resolve_metrics_cid(store_dir: Path, workspace_name: str) -> str:
+    cap_path, ws_key = store_dir / "active_captures.json", workspace_name.strip().casefold()
+    raw_caps = _read_json_safe(cap_path) if not is_symlink_or_junction(cap_path) and cap_path.is_file() else None
+    caps = raw_caps.get("captures") if isinstance(raw_caps, dict) and isinstance(raw_caps.get("captures"), dict) else {}
     if env_cid := str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip():
-        return env_cid
-    cap_path = store_dir / "active_captures.json"
-    if is_symlink_or_junction(cap_path) or not cap_path.is_file() or not isinstance(caps := (_read_json_safe(cap_path) or {}).get("captures"), dict):
-        return ""
+        if isinstance(entry := caps.get(env_cid), dict):
+            return env_cid if (proj := str(entry.get("project") or "").strip().casefold()) in ("", ws_key) else ""
+        return env_cid if _is_cid_sealed(store_dir, env_cid) else ""
     valid = [(k.strip(), v) for k, v in caps.items() if isinstance(k, str) and k.strip() and isinstance(v, dict)]
-    ws_key = workspace_name.strip().casefold()
     pool = [(k, v) for k, v in valid if ws_key and str(v.get("project") or "").strip().casefold() == ws_key] or (valid if len(valid) == 1 and not str(valid[0][1].get("project") or "").strip() else [])
     return max(pool, key=lambda kv: (str(kv[1].get("updated_at") or kv[1].get("started_at") or ""), kv[0]))[0] if pool else ""
 
@@ -192,7 +193,7 @@ def _maybe_close_gravity_metrics(concept_root: Path, projects_data: list[dict], 
     """Clôture best-effort silencieuse de gravity-metrics sur --ack-editorial quand le WIP est propre."""
     if any(isinstance(w := p.get("wip"), dict) and (w.get("code_wip_count", 0) > 0 or (w.get("is_dirty") and not w.get("runtime_only_wip"))) for p in projects_data if isinstance(p, dict)):
         return False
-    env_mh, env_gh = str(os.environ.get("GRAVITY_METRICS_HOME") or "").strip(), str(os.environ.get("GRAVITY_HOME") or "").strip() if gemini_home is None else ""
+    env_mh, env_gh = (str(os.environ.get("GRAVITY_METRICS_HOME") or "").strip(), str(os.environ.get("GRAVITY_HOME") or "").strip()) if gemini_home is None else ("", "")
     def _in_tmp(p: Path) -> bool:
         with contextlib.suppress(OSError, ValueError): return p.expanduser().resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
         return False

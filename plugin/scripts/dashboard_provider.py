@@ -12,6 +12,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
+from _shared.hook_runtime import read_stdin_text  # noqa: E402
 from _shared.path_safety import ensure_no_symlink_or_junction_under, is_symlink_or_junction, is_within_root, safe_home_dir  # noqa: E402
 from core.io_utils import (  # noqa: E402
     BRANCH_LINE_RE, DEPS_LINE_RE, EMPTY_FIELD_TOKENS, MD_H1_RE, PROFILE_LINE_RE,
@@ -336,16 +337,16 @@ def _is_agents_audit_path(code_dir_resolved: Path, file_path: Path, resolved_fil
     dir_parts = [part.lower() for part in resolved_file.parts[:-1]]
     return any(dir_parts[i] == "audits" and dir_parts[i + 1] == "agents" for i in range(len(dir_parts) - 1))
 
-def _scan_code_audits_ro(atelier_root: Path) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]], list[dict[str, Any]], list[tuple[str, str]]]:
+def _collect_code_audit_entries_ro(atelier_root: Path) -> tuple[list[tuple[str, Path]], list[tuple[str, str]]]:
     code_dir = atelier_root / "audits" / "code"
     if is_symlink_or_junction(atelier_root / "audits") or is_symlink_or_junction(code_dir) or not code_dir.is_dir():
-        return [], None, [], []
+        return [], []
     code_resolved = code_dir.resolve()
     try:
         candidates = sorted(code_resolved.rglob("*"))
     except OSError:
-        return [], None, [], []
-    regular, index_audits, sig_tokens = [], [], []
+        return [], []
+    entries, sig_tokens = [], []
     for fpath in candidates:
         if not fpath.is_file() or fpath.suffix.lower() != ".md" or fpath.name.startswith("_"):
             continue
@@ -357,10 +358,16 @@ def _scan_code_audits_ro(atelier_root: Path) -> tuple[list[dict[str, Any]], Opti
             rel_posix = resolved_file.relative_to(code_resolved).as_posix()
         except (OSError, ValueError):
             continue
+        entries.append((rel_posix, resolved_file))
+        sig_tokens.append((rel_posix, _stat_token(resolved_file)))
+    return entries, sig_tokens
+
+def _parse_code_audits_ro(entries: list[tuple[str, Path]]) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]], list[dict[str, Any]]]:
+    regular, index_audits = [], []
+    for rel_posix, resolved_file in entries:
         if (loaded := _read_head_text_ro(resolved_file, MAX_HEAD_BYTES)) is None:
             continue
         text, size_bytes, updated_at = loaded
-        sig_tokens.append((rel_posix, _stat_token(resolved_file)))
         date_m, target_m, title_m = _DATE_PREFIX_RE.match(resolved_file.name), _AUDIT_TARGET_RE.search(text), MD_H1_RE.search(text[:8_192])
         verdict, verdict_tone = _extract_verdict(text)
         entry = {
@@ -373,7 +380,11 @@ def _scan_code_audits_ro(atelier_root: Path) -> tuple[list[dict[str, Any]], Opti
         (index_audits if rel_posix.lower() == "readme.md" else regular).append(entry)
     index_audits.sort(key=lambda a: str(a.get("rel_path") or "").casefold())
     regular.sort(key=lambda a: (str(a.get("date") or ""), str(a.get("updated_at") or ""), str(a.get("rel_path") or "")), reverse=True)
-    return regular, (index_audits[0] if index_audits else None), index_audits, sig_tokens
+    return regular, (index_audits[0] if index_audits else None), index_audits
+
+def _scan_code_audits_ro(atelier_root: Path) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]], list[dict[str, Any]], list[tuple[str, str]]]:
+    entries, sig_tokens = _collect_code_audit_entries_ro(atelier_root)
+    return (*_parse_code_audits_ro(entries), sig_tokens)
 
 def _dir_md_tokens(directory: Path) -> list[tuple[str, str]]:
     if is_symlink_or_junction(directory) or not directory.is_dir():
@@ -519,12 +530,14 @@ def get_architect_view(
     eco_path, delta_path, projects_path = atelier_root / "ECOSYSTEM.md", atelier_root / "tracking" / "snapshots" / "delta.md", atelier_root / "projects.json"
     specs_dir, tasks_dir = atelier_root / "specs", atelier_root / "tasks"
     active_tasks_dir = atelier_root / "handoffs" if not tasks_dir.exists() and not is_symlink_or_junction(tasks_dir) else tasks_dir
-    audits, index_audit, index_audits, audit_tokens = _scan_code_audits_ro(atelier_root)
+    audit_entries, audit_tokens = _collect_code_audit_entries_ro(atelier_root)
     arch_specs_tokens, arch_tasks_tokens = _dir_md_tokens(specs_dir / "archive"), _dir_md_tokens(active_tasks_dir / "archive")
     sig_parts = [atelier.strip(), ws.strip(), atelier_root, discovery_source, reg_sig, *known_paths, _stat_token(eco_path), _stat_token(delta_path), _stat_token(projects_path), *_dir_md_tokens(specs_dir), *_dir_md_tokens(active_tasks_dir), *arch_specs_tokens, *arch_tasks_tokens, *audit_tokens]
     sig = hashlib.sha256("|".join(str(p) for p in sig_parts).encode("utf-8")).hexdigest()[:12]
     if since_signature and since_signature == sig:
         return {"changed": False, "unchanged": True, "signature": sig}
+
+    audits, index_audit, index_audits = _parse_code_audits_ro(audit_entries)
 
     proj_exists, ws_name, public_mode, hot_budgets, watches_count, projects = _read_projects_ro(projects_path, atelier_root, warnings)
     ecosystem, delta = _read_ecosystem_ro(eco_path, hot_budgets.get("ECOSYSTEM.md")), _read_delta_ro(delta_path)
@@ -587,7 +600,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     params, ctx = {}, {}
     try:
-        if sys.stdin is not None and not sys.stdin.isatty() and (raw := sys.stdin.read().strip()):
+        if raw := read_stdin_text(timeout_s=0.5):
             data = json.loads(raw)
             if isinstance(data, dict):
                 params = data.get("params") if isinstance(data.get("params"), dict) else {}

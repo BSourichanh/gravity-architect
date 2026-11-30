@@ -418,7 +418,7 @@ def clean_md_field(raw: str) -> str:
         for cand in backticked:
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", cand):
                 return cand.strip()
-    return text.strip("`* ").strip()
+    return text.replace("`", "").strip("* ").strip()
 
 
 def normalize_target_file(raw: str) -> str:

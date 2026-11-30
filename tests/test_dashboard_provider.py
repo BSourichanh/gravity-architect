@@ -167,6 +167,35 @@ class TestDashboardProvider(unittest.TestCase):
             self.assertFalse(act_json["ok"])
             self.assertIn("Unsupported action", act_json["error"])
 
+    def test_since_signature_stat_only_skips_code_audit_reads_and_stdin_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, _clean_env(), clear=True):
+            ws = Path(tmp) / "atelier"
+            _write_atelier(ws, with_code_audits=True)
+            g_home = Path(tmp) / "g_home"
+            first = dp.get_architect_view(ws=str(ws), gravity_home=g_home)
+            self.assertTrue(first["available"])
+            self.assertEqual(len(first["audits"]), 2)
+            sig = first["signature"]
+
+            with mock.patch.object(dp, "_read_head_text_ro", side_effect=AssertionError("Must not read file contents on signature hit")):
+                hit = dp.get_architect_view(since_signature=sig, ws=str(ws), gravity_home=g_home)
+            self.assertEqual(hit, {"changed": False, "unchanged": True, "signature": sig})
+
+            # Modifying an audit file invalidates signature and triggers parsing
+            audit_file = ws / "audits/code/2026-11-24-code-pass.md"
+            audit_file.write_text("# Code Pass\n\n- **Cible :** `gravity`\n- **Verdict :** `PARTIEL`\n\nUpdated body.\n", encoding="utf-8", newline="\n")
+            miss = dp.get_architect_view(since_signature=sig, ws=str(ws), gravity_home=g_home)
+            self.assertTrue(miss["changed"])
+            self.assertNotEqual(miss["signature"], sig)
+
+            # Verify main() uses read_stdin_text(timeout_s=0.5) so open pipes never hang
+            buf = io.StringIO()
+            with mock.patch.object(dp, "read_stdin_text", return_value=json.dumps({"params": {"ws": str(ws), "since_signature": miss["signature"]}, "context": {"gravity_home": str(g_home)}})) as spy_stdin, mock.patch.object(sys, "stdout", buf):
+                rc = dp.main(["--view", "architect", "--json"])
+            self.assertEqual(rc, 0)
+            spy_stdin.assert_called_once_with(timeout_s=0.5)
+            self.assertEqual(json.loads(buf.getvalue()), {"changed": False, "unchanged": True, "signature": miss["signature"]})
+
     def test_discovery_precedence_and_blocked_selection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, _clean_env(), clear=True):
             tmp_path = Path(tmp)

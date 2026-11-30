@@ -68,6 +68,12 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                 init_workspace.init_workspace(ws, name="Atelier AutoClose", projects=[("demo", "../demo", repo)])
 
                 # 1. Active ANTIGRAVITY_CONVERSATION_ID -> archive <cid> --workspace <ws> (no --update-sealed, no --force)
+                metrics_store = g_home / "gravity" / "metrics"
+                metrics_store.mkdir(parents=True, exist_ok=True)
+                (metrics_store / "active_captures.json").write_text(
+                    json.dumps({"schema_version": 1, "captures": {"conv-abc-123": {"start_step": 1, "project": ws.name}}}),
+                    encoding="utf-8",
+                )
                 with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-abc-123"}, clear=False):
                     sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
                 self.assertTrue(log_path.is_file())
@@ -78,8 +84,7 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
 
                 # 2. Already sealed in history.jsonl -> passes --update-sealed, never --force
                 log_path.unlink()
-                metrics_store = g_home / "gravity" / "metrics"
-                metrics_store.mkdir(parents=True, exist_ok=True)
+                (metrics_store / "active_captures.json").unlink()
                 (metrics_store / "history.jsonl").write_text(
                     json.dumps({"conversation_id": "conv-abc-123", "status": "archived"}) + "\n",
                     encoding="utf-8",
@@ -179,6 +184,10 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                             self.assertFalse(log_path.exists())
                         temp_store = root / "temp-metrics-override"
                         temp_store.mkdir()
+                        (temp_store / "active_captures.json").write_text(
+                            json.dumps({"schema_version": 1, "captures": {"conv-guard": {"start_step": 1, "project": ws_other.name}}}),
+                            encoding="utf-8",
+                        )
                         with mock.patch.dict(os.environ, {"GRAVITY_METRICS_HOME": str(temp_store)}, clear=False):
                             self.assertTrue(sync_tracking._maybe_close_gravity_metrics(ws_other, [{"wip": {"is_dirty": False}}], gemini_home=None))
                             self.assertTrue(log_path.is_file())
@@ -191,6 +200,12 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
             _make_clean_repo(repo)
             log_path = root / "metrics_call.json"
             _install_metrics_stub(g_home, log_path)
+            metrics_store = g_home / "gravity" / "metrics"
+            metrics_store.mkdir(parents=True, exist_ok=True)
+            (metrics_store / "active_captures.json").write_text(
+                json.dumps({"schema_version": 1, "captures": {"conv-wip-test": {"start_step": 1, "project": ws.name}}}),
+                encoding="utf-8",
+            )
 
             with mock.patch.dict(os.environ, {
                 "GRAVITY_ARCHITECT_HOME": str(arch_home),
@@ -237,6 +252,15 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                 # 2. Plugin present, CLI fails (rc=1) -> silent non-blocking, shell=False
                 log_path = root / "metrics_call.json"
                 _install_metrics_stub(g_home, log_path, rc=1)
+                metrics_store = g_home / "gravity" / "metrics"
+                metrics_store.mkdir(parents=True, exist_ok=True)
+                (metrics_store / "active_captures.json").write_text(
+                    json.dumps({"schema_version": 1, "captures": {
+                        "conv-fail": {"start_step": 1, "project": ws.name},
+                        "conv-timeout": {"start_step": 1, "project": ws.name},
+                    }}),
+                    encoding="utf-8",
+                )
                 with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(out_buf):
                     with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-fail"}):
                         with mock.patch.object(sync_tracking.subprocess, "run", wraps=sync_tracking.subprocess.run) as spy_run:
@@ -312,6 +336,25 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
             self.assertFalse(g_home.exists())
             self.assertEqual(v5["current_phase"], "validation")
             self.assertEqual([p["status"] for p in v5["cycle_phases"]], ["done", "done", "done", "done"])
+
+    def test_clean_md_field_balanced_backticks_and_project_tasks_parity(self) -> None:
+        from core import io_utils, renderers
+
+        self.assertEqual(io_utils.clean_md_field("`2026-11-27` — done"), "2026-11-27 — done")
+        self.assertEqual(io_utils.clean_md_field("`2026-11-27` — `done`"), "done")
+        self.assertEqual(io_utils.clean_md_field("2026-11-27` — done"), "2026-11-27 — done")
+        self.assertEqual(io_utils.clean_md_field("`2026-11-27`"), "2026-11-27")
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "atelier"
+            (ws / "tasks").mkdir(parents=True)
+            tpath = ws / "tasks" / "2026-11-27-w1-sample.md"
+            tpath.write_text("# Sample Task\n\n- **Date / Statut :** `2026-11-27` — done\n- **Dépôt cible :** `demo`\n", encoding="utf-8", newline="\n")
+            parsed = io_utils.parse_artifact_file(tpath, ws)
+            self.assertNotIn("`", parsed["status"])
+            self.assertEqual(parsed["status"], "2026-11-27 — done")
+            block = renderers.format_project_tasks_block("demo", {"pending_tasks": [parsed], "archived_tasks": []})
+            for line in block.splitlines():
+                self.assertEqual(line.count("`") % 2, 0, f"Unbalanced backticks in line: {line}")
 
 
 if __name__ == "__main__":
