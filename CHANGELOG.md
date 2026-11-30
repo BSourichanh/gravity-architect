@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Calcul et exposition en lecture seule stricte de `cycle_phases` (`conception`, `planification`, `production`, `validation`) et `current_phase` dans `plugin/scripts/dashboard_provider.py` (`--view architect`).
   - Documentation de l'auto-clôture hybride dans `SKILL.md` et `references/workflows-and-hygiene.md` et couverture unitaire dédiée dans `tests/test_architect_auto_close_and_phases.py`.
 
+### Fixed
+- **[TASK-UX-12] Isolation projet/`tempdir` pour auto-clôture `gravity-metrics` (`SPEC-UX-03`):**
+  - Suppression du repli singleton cross-projet dans `plugin/scripts/sync_tracking.py::_resolve_metrics_cid` lorsqu'une capture active porte un `project` non vide différent de `workspace_name` (comparaison insensible à la casse, repli limité aux captures sans `project`).
+  - Vérification prioritaire du chemin canonique `data/history.jsonl` (avec repli `history.jsonl`) dans `plugin/scripts/sync_tracking.py::_is_cid_sealed`.
+  - Ajout du garde-fou `tempfile.gettempdir()` en no-op silencieux dans `plugin/scripts/sync_tracking.py::_maybe_close_gravity_metrics` lorsque `gemini_home is None` sans override `GRAVITY_METRICS_HOME`/`GRAVITY_HOME` temporaire, et isolation `gemini_home` dans `tests/test_sync_tracking.py` + couverture dédiée dans `tests/test_architect_auto_close_and_phases.py`.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added

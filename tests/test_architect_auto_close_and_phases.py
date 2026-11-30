@@ -102,6 +102,87 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                 argv3 = json.loads(log_path.read_text(encoding="utf-8"))["argv"]
                 self.assertEqual(argv3, ["archive", "cap-xyz-999", "--workspace", str(ws.resolve())])
 
+                # 4. Canonical data/history.jsonl sealed detection -> passes --update-sealed
+                log_path.unlink()
+                (metrics_store / "history.jsonl").unlink()
+                (metrics_store / "data").mkdir(parents=True, exist_ok=True)
+                (metrics_store / "data" / "history.jsonl").write_text(
+                    json.dumps({"conversation_id": "cap-xyz-999", "status": "archived"}) + "\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, env_no_cid, clear=True):
+                    sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
+                argv4 = json.loads(log_path.read_text(encoding="utf-8"))["argv"]
+                self.assertEqual(argv4, ["archive", "cap-xyz-999", "--workspace", str(ws.resolve()), "--update-sealed"])
+
+    def test_cross_project_isolation_and_tempdir_guardrail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_other = root / "tmp70h9mjpb"
+            ws_case = root / "gravity-workshop"
+            repo, g_home, arch_home = root / "demo", root / ".gemini", root / "arch-home"
+            _make_clean_repo(repo)
+            log_path = root / "metrics_call.json"
+            _install_metrics_stub(g_home, log_path)
+            metrics_store = g_home / "gravity" / "metrics"
+            metrics_store.mkdir(parents=True, exist_ok=True)
+
+            env_clean = {
+                k: v for k, v in os.environ.items()
+                if k not in ("ANTIGRAVITY_CONVERSATION_ID", "GRAVITY_METRICS_HOME", "GRAVITY_HOME")
+            }
+            env_clean.update({"GRAVITY_ARCHITECT_HOME": str(arch_home), "GRAVITY_ARCHITECT_SKIP_REGISTRY": "1"})
+
+            with mock.patch.dict(os.environ, env_clean, clear=True):
+                init_workspace.init_workspace(ws_other, name="Atelier Tmp", projects=[("demo", "../demo", repo)])
+                init_workspace.init_workspace(ws_case, name="Atelier GW", projects=[("demo", "../demo", repo)])
+
+                # 1. Singleton capture belonging to another project MUST NOT be closed by tmp70h9mjpb
+                (metrics_store / "active_captures.json").write_text(
+                    json.dumps({"schema_version": 1, "captures": {"cap-gw-1": {"start_step": 1, "project": "Gravity-Workshop"}}}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(sync_tracking._resolve_metrics_cid(metrics_store, ws_other.name), "")
+                sync_tracking.run_sync(config_path=ws_other / "projects.json", concept_root=ws_other, offline=True, ack_editorial=True, gemini_home=g_home)
+                self.assertFalse(log_path.exists())
+
+                # 2. Case-insensitive project match still resolves & closes
+                self.assertEqual(sync_tracking._resolve_metrics_cid(metrics_store, ws_case.name), "cap-gw-1")
+                sync_tracking.run_sync(config_path=ws_case / "projects.json", concept_root=ws_case, offline=True, ack_editorial=True, gemini_home=g_home)
+                self.assertTrue(log_path.is_file())
+                self.assertEqual(json.loads(log_path.read_text(encoding="utf-8"))["argv"][:2], ["archive", "cap-gw-1"])
+
+                # 3. Singleton capture without project still resolves as fallback
+                log_path.unlink()
+                (metrics_store / "active_captures.json").write_text(
+                    json.dumps({"schema_version": 1, "captures": {"cap-anon-1": {"start_step": 1}}}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(sync_tracking._resolve_metrics_cid(metrics_store, ws_other.name), "cap-anon-1")
+
+                # 4. Canonical data/history.jsonl checked by _is_cid_sealed directly
+                self.assertFalse(sync_tracking._is_cid_sealed(metrics_store, "cap-sealed-1"))
+                (metrics_store / "data").mkdir(parents=True, exist_ok=True)
+                (metrics_store / "data" / "history.jsonl").write_text(
+                    json.dumps({"conversation_id": "cap-sealed-1", "status": "archived"}) + "\n",
+                    encoding="utf-8",
+                )
+                self.assertTrue(sync_tracking._is_cid_sealed(metrics_store, "cap-sealed-1"))
+
+                # 5. tempfile.gettempdir() guardrail blocks gemini_home=None without temp override
+                with mock.patch.object(sync_tracking, "safe_home_dir", return_value=root):
+                    with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-guard"}, clear=False):
+                        self.assertFalse(sync_tracking._maybe_close_gravity_metrics(ws_other, [{"wip": {"is_dirty": False}}], gemini_home=None))
+                        self.assertFalse(log_path.exists())
+                        with mock.patch.dict(os.environ, {"GRAVITY_METRICS_HOME": "/nonexistent-real-home/metrics"}, clear=False):
+                            self.assertFalse(sync_tracking._maybe_close_gravity_metrics(ws_other, [{"wip": {"is_dirty": False}}], gemini_home=None))
+                            self.assertFalse(log_path.exists())
+                        temp_store = root / "temp-metrics-override"
+                        temp_store.mkdir()
+                        with mock.patch.dict(os.environ, {"GRAVITY_METRICS_HOME": str(temp_store)}, clear=False):
+                            self.assertTrue(sync_tracking._maybe_close_gravity_metrics(ws_other, [{"wip": {"is_dirty": False}}], gemini_home=None))
+                            self.assertTrue(log_path.is_file())
+
     def test_dirty_wip_dry_run_no_ack_and_runtime_only_wip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

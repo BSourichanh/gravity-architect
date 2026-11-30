@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, contextlib, hashlib, json, os, shutil, subprocess, sys  # noqa: E401
+import argparse, contextlib, hashlib, json, os, shutil, subprocess, sys, tempfile  # noqa: E401
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -171,19 +171,20 @@ def _resolve_metrics_cid(store_dir: Path, workspace_name: str) -> str:
     if is_symlink_or_junction(cap_path) or not cap_path.is_file() or not isinstance(caps := (_read_json_safe(cap_path) or {}).get("captures"), dict):
         return ""
     valid = [(k.strip(), v) for k, v in caps.items() if isinstance(k, str) and k.strip() and isinstance(v, dict)]
-    pool = [(k, v) for k, v in valid if str(v.get("project") or "").strip() == workspace_name] or (valid if len(valid) == 1 else [])
+    ws_key = workspace_name.strip().casefold()
+    pool = [(k, v) for k, v in valid if ws_key and str(v.get("project") or "").strip().casefold() == ws_key] or (valid if len(valid) == 1 and not str(valid[0][1].get("project") or "").strip() else [])
     return max(pool, key=lambda kv: (str(kv[1].get("updated_at") or kv[1].get("started_at") or ""), kv[0]))[0] if pool else ""
 
 
 def _is_cid_sealed(store_dir: Path, cid: str) -> bool:
-    hist_path = store_dir / "history.jsonl"
-    if is_symlink_or_junction(hist_path) or not hist_path.is_file():
-        return False
-    with contextlib.suppress(OSError):
-        for line in hist_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-            with contextlib.suppress(ValueError):
-                if line.strip() and isinstance(obj := json.loads(line), dict) and obj.get("conversation_id") == cid and str(obj.get("status") or "archived").strip().lower() == "archived":
-                    return True
+    for hist_path in (store_dir / "data" / "history.jsonl", store_dir / "history.jsonl"):
+        if (hist_path.parent != store_dir and is_symlink_or_junction(hist_path.parent)) or is_symlink_or_junction(hist_path) or not hist_path.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            for line in hist_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                with contextlib.suppress(ValueError):
+                    if line.strip() and isinstance(obj := json.loads(line), dict) and obj.get("conversation_id") == cid and str(obj.get("status") or "archived").strip().lower() == "archived":
+                        return True
     return False
 
 
@@ -191,18 +192,18 @@ def _maybe_close_gravity_metrics(concept_root: Path, projects_data: list[dict], 
     """Clôture best-effort silencieuse de gravity-metrics sur --ack-editorial quand le WIP est propre."""
     if any(isinstance(w := p.get("wip"), dict) and (w.get("code_wip_count", 0) > 0 or (w.get("is_dirty") and not w.get("runtime_only_wip"))) for p in projects_data if isinstance(p, dict)):
         return False
+    env_mh, env_gh = str(os.environ.get("GRAVITY_METRICS_HOME") or "").strip(), str(os.environ.get("GRAVITY_HOME") or "").strip() if gemini_home is None else ""
+    def _in_tmp(p: Path) -> bool:
+        with contextlib.suppress(OSError, ValueError): return p.expanduser().resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+        return False
+    if gemini_home is None and _in_tmp(concept_root) and not ((ov := env_mh or env_gh) and _in_tmp(Path(ov))):
+        return False
     g_home = gemini_home if gemini_home is not None else (safe_home_dir() / ".gemini")
     cli_path = g_home / "config" / "plugins" / "gravity-metrics" / "scripts" / "cli.py"
-    if is_symlink_or_junction(cli_path) or not cli_path.is_file():
-        return False
-    env_mh = str(os.environ.get("GRAVITY_METRICS_HOME") or "").strip()
-    env_gh = str(os.environ.get("GRAVITY_HOME") or "").strip() if gemini_home is None else ""
+    if is_symlink_or_junction(cli_path) or not cli_path.is_file(): return False
     store_dir = Path(env_mh).expanduser() if env_mh else (Path(env_gh).expanduser() / "metrics" if env_gh else (g_home / "gravity" / "metrics"))
-    if not (cid := _resolve_metrics_cid(store_dir, concept_root.name)):
-        return False
-    cmd = [sys.executable, "-B", str(cli_path), "archive", cid, "--workspace", str(concept_root)]
-    if _is_cid_sealed(store_dir, cid):
-        cmd.append("--update-sealed")
+    if not (cid := _resolve_metrics_cid(store_dir, concept_root.name)): return False
+    cmd = [sys.executable, "-B", str(cli_path), "archive", cid, "--workspace", str(concept_root)] + (["--update-sealed"] if _is_cid_sealed(store_dir, cid) else [])
     with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
         return subprocess.run(cmd, shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False).returncode == 0
     return False

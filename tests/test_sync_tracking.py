@@ -848,11 +848,12 @@ class TestSyncTracking(unittest.TestCase):
                 encoding="utf-8",
             )
             out_dir = root / "tracking"
+            fake_gemini = root / ".gemini"
             sync_tracking.run_sync(
-                config_path=cfg_path, out_dir=out_dir, concept_root=root, ack_editorial=True
+                config_path=cfg_path, out_dir=out_dir, concept_root=root, ack_editorial=True, gemini_home=fake_gemini
             )
             sync_tracking.run_sync(
-                config_path=cfg_path, out_dir=out_dir, concept_root=root
+                config_path=cfg_path, out_dir=out_dir, concept_root=root, gemini_home=fake_gemini
             )
 
             watched = [
