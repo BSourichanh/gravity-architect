@@ -13,6 +13,10 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from _shared.atomic_io import write_json_atomic  # noqa: E402
 from _shared.path_safety import is_symlink_or_junction  # noqa: E402
+try:
+    from core.code_graph import evaluate_waves_blast_radius  # noqa: E402
+except ImportError:  # pragma: no cover
+    from .code_graph import evaluate_waves_blast_radius  # noqa: E402
 from core.io_utils import (  # noqa: E402
     HYBRID_ANCHOR_RE,
     configure_utf8_stdio,
@@ -36,13 +40,8 @@ def is_non_code_file(path_str: str) -> bool:
     name = p.rsplit("/", 1)[-1]
     if p.endswith((".md", ".rst", ".txt")) or p.startswith("docs/") or "/docs/" in p:
         return True
-    return (
-        p.startswith("tests/")
-        or "/tests/" in p
-        or name.startswith("test_")
-        or "_test." in name
-        or ".test." in name
-        or ".spec." in name
+    return p.startswith("tests/") or "/tests/" in p or name.startswith("test_") or any(
+        tok in name for tok in ("_test.", ".test.", ".spec.")
     )
 
 
@@ -124,11 +123,7 @@ def _normalize_task_anchors(raw_anchors: dict | None) -> dict[str, list[str]]:
 
 def _is_archived_spec_path(norm_path: str) -> bool:
     low = norm_path.lower().lstrip("/")
-    return (
-        low.startswith("specs/archive/")
-        or low.startswith("archive/")
-        or "/specs/archive/" in f"/{low}"
-    )
+    return low.startswith(("specs/archive/", "archive/")) or "/specs/archive/" in f"/{low}"
 
 
 def _load_spec_index(
@@ -138,20 +133,8 @@ def _load_spec_index(
     require_spec: bool | None,
 ) -> tuple[bool, Path | None, Path | None, Path | None, dict[str, dict], dict[str, dict]]:
     ws_resolved = workspace_root.expanduser().resolve() if workspace_root is not None else None
-    resolved_specs_dir = (
-        specs_dir.expanduser().resolve()
-        if specs_dir is not None
-        else ((ws_resolved / "specs") if ws_resolved is not None else None)
-    )
-    active = (
-        require_spec
-        if require_spec is not None
-        else (
-            spec_map is not None
-            or specs_dir is not None
-            or (resolved_specs_dir is not None and resolved_specs_dir.is_dir())
-        )
-    )
+    resolved_specs_dir = specs_dir.expanduser().resolve() if specs_dir is not None else ((ws_resolved / "specs") if ws_resolved is not None else None)
+    active = require_spec if require_spec is not None else (spec_map is not None or specs_dir is not None or (resolved_specs_dir is not None and resolved_specs_dir.is_dir()))
     active_by_key: dict[str, dict] = {}
     archived_by_key: dict[str, dict] = {}
     scan_root: Path | None = None
@@ -244,6 +227,7 @@ def validate_waves(
     specs_dir: Path | None = None,
     spec_map: dict[str, dict] | None = None,
     require_spec: bool | None = None,
+    strict_blast_radius: bool = False,
 ) -> dict:
     """Valide un lot de tasks selon les règles fail-closed (vagues, fichiers, DAG, ancres, <= 5 code, Spec)."""
     errors: list[str] = []
@@ -251,7 +235,8 @@ def validate_waves(
     spec_active, ws_resolved, resolved_specs_dir, scan_root, active_specs, archived_specs = _load_spec_index(
         workspace_root, specs_dir, spec_map, require_spec
     )
-    known_ids = _extract_known_project_ids(projects_cfg, workspace_root=ws_resolved)
+    project_specs = _extract_project_specs(projects_cfg, base_dir=ws_resolved)
+    known_ids = set(project_specs.keys()) if project_specs is not None else None
 
     task_map: dict[str, dict] = {}
     wave_map: dict[str, int] = {}
@@ -420,6 +405,10 @@ def validate_waves(
         if color[tid] == white:
             _dfs(tid)
 
+    br_warnings, br_errors = evaluate_waves_blast_radius(tasks, project_specs, strict=strict_blast_radius)
+    warnings.extend(br_warnings)
+    errors.extend(br_errors)
+
     return {
         "ok": len(errors) == 0,
         "errors": errors,
@@ -549,6 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tasks-dir", type=Path, default=None, help="Répertoire tasks/ explicite à valider.")
     parser.add_argument("--config", type=Path, default=None, help="Chemin explicite vers projects.json.")
     parser.add_argument("--json", action="store_true", help="Sortie JSON structurée.")
+    parser.add_argument("--strict-blast-radius", action="store_true", help="Rend bloquants les appelants hors périmètre détectés par AST.")
     return parser
 
 
@@ -590,11 +580,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.export_wave is not None:
             payload = export_wave(
-                tasks,
-                args.export_wave,
-                workspace_root=concept_root,
-                projects_cfg=projects_cfg,
-                tasks_dir=tasks_dir,
+                tasks, args.export_wave, workspace_root=concept_root, projects_cfg=projects_cfg, tasks_dir=tasks_dir
             )
             serialized = json.dumps(payload, indent=2, ensure_ascii=False)
             if args.out is not None:
@@ -603,15 +589,12 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(f"Chemin de sortie symlink/junction interdit : {raw_out}")
                 out_path = raw_out.resolve()
                 write_json_atomic(out_path, payload, indent=2, ensure_ascii=False)
-                if args.json:
-                    print(serialized)
-                else:
-                    print(f"[PASS] Vague {args.export_wave} exportée vers {out_path} ({len(payload['tasks'])} task(s)).")
+                print(serialized if args.json else f"[PASS] Vague {args.export_wave} exportée vers {out_path} ({len(payload['tasks'])} task(s)).")
             else:
                 print(serialized)
             return 0
 
-        result = validate_waves(tasks, projects_cfg=projects_cfg, workspace_root=concept_root)
+        result = validate_waves(tasks, projects_cfg=projects_cfg, workspace_root=concept_root, strict_blast_radius=args.strict_blast_radius)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "errors": [str(exc)], "warnings": [], "task_count": 0, "waves": {}}, ensure_ascii=False))
@@ -624,10 +607,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     elif result["ok"]:
         print(f"[PASS] Validation des vagues réussie ({result['task_count']} task(s), {len(result['waves'])} vague(s)).")
+        for warn in result["warnings"]:
+            print(f"  [WARN] {warn}")
     else:
         print(f"[FAIL] Validation des vagues échouée ({len(result['errors'])} erreur(s)) :", file=sys.stderr)
         for err in result["errors"]:
             print(f"  - {err}", file=sys.stderr)
+        for warn in result["warnings"]:
+            print(f"  [WARN] {warn}", file=sys.stderr)
     return 0 if result["ok"] else 1
 
 

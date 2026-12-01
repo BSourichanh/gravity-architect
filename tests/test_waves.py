@@ -665,6 +665,118 @@ class TestWavesValidation(unittest.TestCase):
             self.assertIn("symlink", err_buf.getvalue().lower())
             self.assertEqual(real_target.read_text(encoding="utf-8"), '{"keep": true}\n')
 
+    def test_blast_radius_warnings_by_default_and_strict_failure_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "atelier"
+            repo = root / "alpha"
+            (ws / "specs").mkdir(parents=True)
+            (ws / "tasks").mkdir(parents=True)
+            (repo / "src").mkdir(parents=True)
+
+            (repo / "src" / "__init__.py").write_text("", encoding="utf-8")
+            (repo / "src" / "core.py").write_text(
+                "class Service:\n"
+                "    def execute(self) -> int:\n"
+                "        return 1\n\n"
+                "def run() -> int:\n"
+                "    return 0\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "caller_imp.py").write_text(
+                "from src.core import run\n\n"
+                "def entry() -> int:\n"
+                "    return run()\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "caller_sym.py").write_text(
+                "def trigger(svc) -> int:\n"
+                "    return svc.execute()\n",
+                encoding="utf-8",
+            )
+
+            (ws / "projects.json").write_text(
+                json.dumps({"schema_version": 6, "projects": [{"id": "alpha", "path": "../alpha"}]}),
+                encoding="utf-8",
+            )
+            (ws / "specs" / "2026-12-01-br.md").write_text(
+                "# Spec BR\n- **Spec ID :** `SPEC-BR-01`\n- **Statut :** `validated`\n",
+                encoding="utf-8",
+            )
+            (ws / "tasks" / "2026-12-01-w1-alpha.md").write_text(
+                "# Task BR\n"
+                "- **Task ID :** `TASK-BR-01`\n"
+                "- **Spec ID :** `SPEC-BR-01`\n"
+                "- **Spec source :** `specs/2026-12-01-br.md`\n"
+                "- **Acceptance Criteria Covered :** `AC-1`\n"
+                "- **Date / Statut :** `2026-12-01` — `ready`\n"
+                "- **Vague :** `1`\n"
+                "- **Dépôt cible :** `alpha`\n\n"
+                "## Ancres exactes\n"
+                "- `src/core.py::Service.execute (~L1-L6)`\n",
+                encoding="utf-8",
+            )
+
+            tasks = io_utils.scan_md_dir(ws / "tasks", ws)
+            cfg = io_utils.load_config(ws / "projects.json")
+
+            res_warn = waves.validate_waves(tasks, projects_cfg=cfg, workspace_root=ws)
+            self.assertTrue(res_warn["ok"], res_warn["errors"])
+            self.assertEqual(res_warn["errors"], [])
+            self.assertEqual(len(res_warn["warnings"]), 1)
+            warn_msg = res_warn["warnings"][0]
+            self.assertIn("2026-12-01-w1-alpha", warn_msg)
+            self.assertIn("src/core.py", warn_msg)
+            self.assertIn("src/caller_imp.py", warn_msg)
+            self.assertIn("src/caller_sym.py", warn_msg)
+
+            res_strict = waves.validate_waves(tasks, projects_cfg=cfg, workspace_root=ws, strict_blast_radius=True)
+            self.assertFalse(res_strict["ok"])
+            self.assertEqual(res_strict["warnings"], [])
+            self.assertEqual(len(res_strict["errors"]), 1)
+            self.assertIn("src/caller_imp.py", res_strict["errors"][0])
+
+            buf_text = io.StringIO()
+            with contextlib.redirect_stdout(buf_text):
+                rc_text = waves.main(["--check-waves", "--workspace", str(ws)])
+            self.assertEqual(rc_text, 0)
+            self.assertIn("[PASS]", buf_text.getvalue())
+            self.assertIn("[WARN]", buf_text.getvalue())
+            self.assertIn("src/caller_imp.py", buf_text.getvalue())
+
+            buf_strict = io.StringIO()
+            with contextlib.redirect_stdout(buf_strict):
+                rc_strict = waves.main(["--check-waves", "--workspace", str(ws), "--strict-blast-radius", "--json"])
+            self.assertEqual(rc_strict, 1)
+            payload_strict = json.loads(buf_strict.getvalue())
+            self.assertFalse(payload_strict["ok"])
+            self.assertEqual(payload_strict["warnings"], [])
+            self.assertTrue(any("src/caller_sym.py" in e for e in payload_strict["errors"]))
+
+            res_scoped = waves.validate_waves(
+                [
+                    _make_task(
+                        "t-scoped",
+                        wave=1,
+                        target_project="alpha",
+                        target_files=["src/core.py", "src/caller_imp.py", "src/caller_sym.py"],
+                        anchors={
+                            "src/core.py": ["src/core.py::Service.execute"],
+                            "src/caller_imp.py": ["src/caller_imp.py::entry"],
+                            "src/caller_sym.py": ["src/caller_sym.py::trigger"],
+                        },
+                        spec_id="SPEC-BR-01",
+                        spec_source="specs/2026-12-01-br.md",
+                        acceptance_criteria=["AC-1"],
+                    )
+                ],
+                projects_cfg=cfg,
+                workspace_root=ws,
+                strict_blast_radius=True,
+            )
+            self.assertTrue(res_scoped["ok"], res_scoped["errors"])
+            self.assertEqual(res_scoped["warnings"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

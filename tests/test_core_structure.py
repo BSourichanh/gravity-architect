@@ -27,6 +27,7 @@ CORE_MODULES = (
     "watches.py",
     "delta.py",
     "renderers.py",
+    "code_graph.py",
     "waves.py",
 )
 
@@ -99,6 +100,7 @@ class TestCoreStructureAndFacades(unittest.TestCase):
         from core import io_utils
         from core.io_utils import write_utf8
 
+        self.assertIn("scripts/code_graph_audit.py", install.EXEC_SCRIPTS)
         self.assertIn("scripts/dashboard_provider.py", install.EXEC_SCRIPTS)
         with mock.patch.object(io_utils, "write_text_atomic", wraps=io_utils.write_text_atomic) as spy_write, mock.patch.object(
             io_utils, "safe_home_dir", return_value=Path("/tmp/safe-home")
@@ -141,6 +143,7 @@ class TestCoreStructureAndFacades(unittest.TestCase):
                 "hooks.json",
                 "hooks/pre_invocation_architect.py",
                 "scripts/atelier_status.py",
+                "scripts/code_graph_audit.py",
                 "scripts/dashboard_provider.py",
                 "_shared/atomic_io.py",
                 "_shared/file_lock.py",

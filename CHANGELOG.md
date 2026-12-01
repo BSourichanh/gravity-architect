@@ -8,10 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **[TASK-AST-01] Moteur AST `code_graph.py`, audit God Nodes & blast radius `waves.py` (`SPEC-AST-01`):**
+  - Nouveau module `plugin/core/code_graph.py` (`<= 450` L, 100 % stdlib Python 3.10+) : `build_python_graph` (imports relatifs/absolus, `defs`/`refs`/`calls`, tolérance `SyntaxError`, protection anti-symlink `_shared.path_safety.is_symlink_or_junction`), `detect_god_nodes_and_cycles` (fan-in/fan-out, DFS 3 couleurs, modules isolés), `compute_blast_radius` et `evaluate_waves_blast_radius`.
+  - Nouveau CLI lecture seule `plugin/scripts/code_graph_audit.py` (`--repo`, `--json`, `--md`, `--top`, `--fan-in-warn`, `--fan-out-warn`), enregistré dans `install.py::EXEC_SCRIPTS` et documenté dans `plugin/skills/gravity-architect/SKILL.md` (`audit [repo|all]`).
+  - Couverture unitaire dédiée dans `tests/test_code_graph.py` et ajouts dans `tests/test_waves.py` et `tests/test_core_structure.py`.
 - **[TASK-UX-03] Clôture auto `gravity-metrics` en Validation & `cycle_phases` RO (`SPEC-UX-01`):**
   - Déclenchement silencieux *best-effort* de `gravity-metrics/scripts/cli.py archive` (`shell=False`, `--update-sealed` si déjà scellé, jamais `--force`) dans `plugin/scripts/sync_tracking.py` lors de `--ack-editorial` avec `0` WIP sale dans les dépôts suivis.
   - Calcul et exposition en lecture seule stricte de `cycle_phases` (`conception`, `planification`, `production`, `validation`) et `current_phase` dans `plugin/scripts/dashboard_provider.py` (`--view architect`).
   - Documentation de l'auto-clôture hybride dans `SKILL.md` et `references/workflows-and-hygiene.md` et couverture unitaire dédiée dans `tests/test_architect_auto_close_and_phases.py`.
+
+### Changed
+- **[TASK-AST-01] Contrôle blast radius dans `plugin/core/waves.py` (`SPEC-AST-01`):**
+  - Extension de `validate_waves(..., strict_blast_radius=False)` et ajout de `--strict-blast-radius` en CLI (`warnings` non bloquants par défaut, bascule en `errors` sous `--strict-blast-radius`), tout en maintenant `plugin/core/waves.py <= 650` lignes.
 
 ### Fixed
 - **[TASK-AUD-03] Fast-path `since_signature` stat-only, isolation `sync_tracking` & `clean_md_field` (`SPEC-AUD-01`):**
