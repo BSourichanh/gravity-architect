@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import configparser
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ try:
 except ImportError:  # pragma: no cover - fallback Python 3.10
     tomllib = None
 
+from _shared.path_safety import is_symlink_or_junction
 from core.discovery import (
     detect_plugin_manifest,
     detect_version_source,
@@ -524,3 +526,111 @@ def collect_project_snapshot(
 
     _collect_git_metadata(snapshot, repo_dir, main_branch, dev_branch, version_rel, version_json_path, ignore_paths, runner)
     return snapshot
+
+
+MAX_PROJECT_WORKTREES = 12
+
+
+def _run_git_ro(
+    cmd: list[str],
+    *,
+    timeout_s: float,
+    cmd_runner: Callable[..., tuple[int, str, str]] | None,
+) -> tuple[int, str, str]:
+    if cmd_runner is None:
+        return run_readonly_cmd(cmd, timeout=timeout_s)
+    try:
+        params = inspect.signature(cmd_runner).parameters.values()
+        accepts_timeout = any(p.name == "timeout" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    except (TypeError, ValueError):
+        accepts_timeout = False
+    return cmd_runner(cmd, timeout=timeout_s) if accepts_timeout else cmd_runner(cmd)
+
+
+def _parse_worktree_porcelain(raw_output: str) -> list[dict[str, str | None]]:
+    """Parse `git worktree list --porcelain` en blocs {path, branch, head}."""
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for raw_line in raw_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current:
+                blocks.append(current)
+                current = []
+            continue
+        current.append(line)
+    if current:
+        blocks.append(current)
+
+    entries: list[dict[str, str | None]] = []
+    for block in blocks:
+        wt_path, branch, head, detached, bare = "", "", None, False, False
+        for line in block:
+            if line.startswith("worktree "):
+                wt_path = line[len("worktree "):].strip()
+            elif line.startswith("HEAD "):
+                sha = line[len("HEAD "):].strip()
+                if sha and sha != "(error)":
+                    head = sha[:7]
+            elif line.startswith("branch "):
+                ref = line[len("branch "):].strip()
+                branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+            elif line == "detached":
+                detached = True
+            elif line == "bare":
+                bare = True
+        if not wt_path:
+            continue
+        if not branch:
+            branch = "(detached)" if detached else ("(bare)" if bare else "")
+        entries.append({"path": wt_path, "branch": branch, "head": head})
+    return entries
+
+
+def collect_project_worktrees(
+    repo_dir: Path | str,
+    *,
+    max_worktrees: int = MAX_PROJECT_WORKTREES,
+    timeout_s: float = 2.0,
+    cmd_runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> list[dict[str, object]]:
+    """Collecte en lecture seule les worktrees secondaires actifs d'un dépôt Git (borné, timeout-safe)."""
+    repo_path = Path(repo_dir)
+    if is_symlink_or_junction(repo_path) or (cmd_runner is None and not repo_path.is_dir()):
+        return []
+    limit = max(0, min(int(max_worktrees), MAX_PROJECT_WORKTREES))
+    if limit == 0:
+        return []
+    eff_timeout = min(max(float(timeout_s), 0.1), 2.0)
+
+    rc, out, _ = _run_git_ro(
+        ["git", "-C", str(repo_path), "worktree", "list", "--porcelain"],
+        timeout_s=eff_timeout,
+        cmd_runner=cmd_runner,
+    )
+    if rc != 0 or not out.strip():
+        return []
+
+    entries = _parse_worktree_porcelain(out)
+    secondary = entries[1: 1 + limit] if len(entries) > 1 else []
+    results: list[dict[str, object]] = []
+    for item in secondary:
+        wt_path = str(item["path"] or "")
+        wt_obj = Path(wt_path)
+        dirty: bool | None = None
+        if not is_symlink_or_junction(wt_obj) and (cmd_runner is not None or wt_obj.is_dir()):
+            s_rc, s_out, _ = _run_git_ro(
+                ["git", "-C", wt_path, "status", "--porcelain=v1"],
+                timeout_s=eff_timeout,
+                cmd_runner=cmd_runner,
+            )
+            if s_rc == 0:
+                dirty = bool(s_out.strip())
+        results.append({
+            "path": wt_path,
+            "branch": str(item["branch"] or ""),
+            "head": item["head"],
+            "dirty": dirty,
+        })
+    return results
+

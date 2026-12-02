@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **[TASK-UX-29] Collecte RO & SPI-1 des worktrees secondaires actifs (`SPEC-UX-10`):**
+  - Nouveau helper lecture seule `collect_project_worktrees(repo_dir)` dans `plugin/core/git_collector.py` (`git -C <repo> worktree list --porcelain` avec timeout `<= 2 s`, borné à `<= 12` worktrees secondaires hors checkout principal, exposant `path`, `branch`, `head`, `dirty`).
+  - Exposition de `worktrees` par projet dans `plugin/scripts/dashboard_provider.py` (`get_architect_view` / `build_architect_payload`) en respectant `MAX_PAYLOAD_BYTES` via `_enforce_payload_budget()`.
+  - Couverture unitaire dédiée dans `tests/test_worktrees_spi.py`.
 - **[TASK-UX-27] Shim `scripts/waves.py`, `--workspace`, `--close-metrics` opt-in, `--allow-missing` & hook `PreInvocation` (`SPEC-UX-10`):**
   - Nouveau shim CLI minimal `plugin/scripts/waves.py` (`<= 25` L) déléguant directement à `plugin/core/waves.py::main` sans duplication.
   - Support de `--workspace <DIR>` via `validate_workspace()` dans `plugin/scripts/validate.py` (`./plugin`, racine dépôt ou atelier initialisé).

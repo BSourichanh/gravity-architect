@@ -14,6 +14,7 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from _shared.hook_runtime import read_stdin_text  # noqa: E402
 from _shared.path_safety import ensure_no_symlink_or_junction_under, is_symlink_or_junction, is_within_root, safe_home_dir  # noqa: E402
+from core.git_collector import collect_project_worktrees  # noqa: E402
 from core.io_utils import (  # noqa: E402
     BRANCH_LINE_RE, DEPS_LINE_RE, EMPTY_FIELD_TOKENS, MD_H1_RE, PROFILE_LINE_RE,
     SPEC_SOURCE_RE, STATUS_LINE_RE, TARGET_LINE_RE, WAVE_LINE_RE,
@@ -408,7 +409,19 @@ def _target_mentions_project(target_str: str, pid: str, pname: str) -> bool:
     tokens = {tok.strip().casefold() for tok in re.split(r"[|,;/()]+", target_str) if tok.strip()} if target_str else set()
     return bool(tokens) and ((bool(pid) and pid.casefold() in tokens) or (bool(pname) and pname.casefold() in tokens))
 
-def _enrich_projects_ro(projects: list[dict[str, Any]], ecosystem: dict[str, Any], specs: list[dict[str, Any]], tasks: list[dict[str, Any]], audits: list[dict[str, Any]]) -> None:
+def _resolve_project_worktrees_ro(raw_path: str, atelier_root: Optional[Path]) -> list[dict[str, Any]]:
+    if not raw_path:
+        return []
+    cand = Path(raw_path).expanduser()
+    repo_dir = cand if cand.is_absolute() else ((atelier_root / cand) if atelier_root is not None else None)
+    if repo_dir is None or is_symlink_or_junction(repo_dir):
+        return []
+    try:
+        return collect_project_worktrees(repo_dir.resolve())
+    except OSError:
+        return []
+
+def _enrich_projects_ro(projects: list[dict[str, Any]], ecosystem: dict[str, Any], specs: list[dict[str, Any]], tasks: list[dict[str, Any]], audits: list[dict[str, Any]], *, atelier_root: Optional[Path] = None) -> None:
     eco_map = ecosystem.get("projects_status") if isinstance(ecosystem.get("projects_status"), dict) else {}
     eco_by_cf = {str(k).casefold(): v for k, v in eco_map.items() if isinstance(v, dict)}
     for proj in projects:
@@ -421,6 +434,7 @@ def _enrich_projects_ro(projects: list[dict[str, Any]], ecosystem: dict[str, Any
             "specs_count": sum(1 for s in specs if _target_mentions_project(str(s.get("target_project") or ""), pid, pname)),
             "tasks_count": sum(1 for t in tasks if _target_mentions_project(str(t.get("target_project") or ""), pid, pname)),
             "audits_count": sum(1 for a in audits if _target_mentions_project(str(a.get("target") or ""), pid, pname)),
+            "worktrees": _resolve_project_worktrees_ro(str(proj.get("path") or "").strip(), atelier_root),
         })
 
 def _build_waves_summary(tasks: list[dict[str, Any]]) -> dict[str, Any]:
@@ -490,6 +504,11 @@ def _enforce_payload_budget(payload: dict[str, Any], list_keys: Sequence[str], m
         return payload
     payload["truncated"] = True
     for key in list_keys:
+        if key == "projects" and isinstance(payload.get("projects"), list):
+            while _size() >= max_bytes and any(isinstance(p, dict) and isinstance(p.get("worktrees"), list) and p["worktrees"] for p in payload["projects"]):
+                for p in payload["projects"]:
+                    if isinstance(p, dict) and isinstance(p.get("worktrees"), list) and p["worktrees"]:
+                        p["worktrees"] = p["worktrees"][: len(p["worktrees"]) // 2]
         items = payload.get(key)
         while _size() >= max_bytes and isinstance(items, list) and items:
             items = items[: max(0, len(items) // 2)]
@@ -542,7 +561,7 @@ def get_architect_view(
     proj_exists, ws_name, public_mode, hot_budgets, watches_count, projects = _read_projects_ro(projects_path, atelier_root, warnings)
     ecosystem, delta = _read_ecosystem_ro(eco_path, hot_budgets.get("ECOSYSTEM.md")), _read_delta_ro(delta_path)
     specs, tasks = _scan_flat_artifacts_ro(specs_dir, atelier_root), _scan_flat_artifacts_ro(active_tasks_dir, atelier_root)
-    _enrich_projects_ro(projects, ecosystem, specs, tasks, audits)
+    _enrich_projects_ro(projects, ecosystem, specs, tasks, audits, atelier_root=atelier_root)
     cycle_phases, current_phase = _build_cycle_phases(
         specs, tasks, delta,
         archived_specs_count=len(arch_specs_tokens), archived_tasks_count=len(arch_tasks_tokens),
@@ -559,6 +578,9 @@ def get_architect_view(
     return _enforce_payload_budget(base_payload, ("audits", "tasks", "specs", "projects", "ateliers"))
 
 
+build_architect_payload = get_architect_view
+
+
 def get_health_view(*, gravity_home: Optional[Path] = None, architect_home: Optional[Path] = None) -> dict[str, Any]:
     """Return read-only SPI-1 health status for Gravity Architect."""
     warnings: list[str] = []
@@ -568,19 +590,13 @@ def get_health_view(*, gravity_home: Optional[Path] = None, architect_home: Opti
         warnings.append(f"Ignored symlinked or junction ateliers registry: {reg_path}.")
         return {"ok": True, "status": "WARN", "summary": "ateliers.json absent", "warnings": warnings}
     if not reg_path.is_file():
-        return {
-            "ok": True,
-            "status": "WARN",
-            "summary": "ateliers.json absent",
-            "warnings": [f"Module 'architect' actif mais {reg_path} absent : lancez /gravity-architect init ou /gravity-architect sync dans votre atelier."],
-        }
+        return {"ok": True, "status": "WARN", "summary": "ateliers.json absent", "warnings": [f"Module 'architect' actif mais {reg_path} absent : lancez /gravity-architect init ou /gravity-architect sync dans votre atelier."]}
     ateliers = _load_registered_ateliers_ro(reg_path, warnings)
     if not ateliers:
         if not warnings:
             warnings.append(f"Module 'architect' actif mais {reg_path} ne contient aucun atelier valide : lancez /gravity-architect init ou /gravity-architect sync.")
         return {"ok": True, "status": "WARN", "summary": "0 atelier valide", "warnings": warnings}
     return {"ok": True, "status": "OK", "summary": f"{len(ateliers)} atelier(s) valide(s)", "warnings": warnings}
-
 
 def main(argv: Optional[list[str]] = None) -> int:
     configure_utf8_stdio()
@@ -618,13 +634,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             since_signature=args.since_signature or str(params.get("since_signature") or ""),
             atelier=args.atelier or str(params.get("atelier") or ""),
             ws=args.ws or str(params.get("ws") or ctx.get("ws") or ""),
-            gravity_home=gravity_home,
-            architect_home=architect_home,
+            gravity_home=gravity_home, architect_home=architect_home,
             architect_workspace=args.architect_workspace or _opt(ctx.get("architect_workspace")),
         )
     sys.stdout.write(json.dumps(payload, indent=None if args.json else 2, ensure_ascii=False) + "\n")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
