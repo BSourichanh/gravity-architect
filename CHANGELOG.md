@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **[TASK-UX-27] Shim `scripts/waves.py`, `--workspace`, `--close-metrics` opt-in, `--allow-missing` & hook `PreInvocation` (`SPEC-UX-10`):**
+  - Nouveau shim CLI minimal `plugin/scripts/waves.py` (`<= 25` L) déléguant directement à `plugin/core/waves.py::main` sans duplication.
+  - Support de `--workspace <DIR>` via `validate_workspace()` dans `plugin/scripts/validate.py` (`./plugin`, racine dépôt ou atelier initialisé).
+  - Rappel non bloquant en *passthrough* dans `plugin/hooks/pre_invocation_architect.py` sur `/gravity-architect "<instruction>"` (hors sous-commandes `init|add|sync|status|spec|task|archive|audit`) injectant `active_specs`, `active_tasks`, `dirty_repos` et la séparation `specs/` vs `tasks/`.
+  - Couverture unitaire dédiée dans `tests/test_cli_and_hooks.py`.
 - **[TASK-AST-01] Moteur AST `code_graph.py`, audit God Nodes & blast radius `waves.py` (`SPEC-AST-01`):**
   - Nouveau module `plugin/core/code_graph.py` (`<= 450` L, 100 % stdlib Python 3.10+) : `build_python_graph` (imports relatifs/absolus, `defs`/`refs`/`calls`, tolérance `SyntaxError`, protection anti-symlink `_shared.path_safety.is_symlink_or_junction`), `detect_god_nodes_and_cycles` (fan-in/fan-out, DFS 3 couleurs, modules isolés), `compute_blast_radius` et `evaluate_waves_blast_radius`.
   - Nouveau CLI lecture seule `plugin/scripts/code_graph_audit.py` (`--repo`, `--json`, `--md`, `--top`, `--fan-in-warn`, `--fan-out-warn`), enregistré dans `install.py::EXEC_SCRIPTS` et documenté dans `plugin/skills/gravity-architect/SKILL.md` (`audit [repo|all]`).
@@ -18,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Documentation de l'auto-clôture hybride dans `SKILL.md` et `references/workflows-and-hygiene.md` et couverture unitaire dédiée dans `tests/test_architect_auto_close_and_phases.py`.
 
 ### Changed
+- **[TASK-UX-27] Clôture `gravity-metrics` opt-in, `--add` frère *fail-closed* & documentation userflows (`SPEC-UX-10`):**
+  - Suppression du déclenchement implicite de `_maybe_close_gravity_metrics()` sur `--ack-editorial` seul dans `plugin/scripts/sync_tracking.py` (désormais strictement opt-in via `close_metrics=True` / `--close-metrics`).
+  - Contrôle d'existence du chemin avant écriture de `projects.json` dans `plugin/scripts/init_workspace.py::add_projects_to_workspace` : échec *fail-closed* avec erreur structurée proposant `../<arg>` si présent en frère (`--allow-missing` opt-in).
+  - Mise à jour de `plugin/skills/gravity-architect/SKILL.md` : `<PLUGIN_DIR>/core/waves.py`, séparation Cycle Atelier vs Session continue, et clause d'autonomie mandatée sur `dev` (arrêt sur `Porte 6`).
 - **[TASK-AST-01] Contrôle blast radius dans `plugin/core/waves.py` (`SPEC-AST-01`):**
   - Extension de `validate_waves(..., strict_blast_radius=False)` et ajout de `--strict-blast-radius` en CLI (`warnings` non bloquants par défaut, bascule en `errors` sous `--strict-blast-radius`), tout en maintenant `plugin/core/waves.py <= 650` lignes.
 

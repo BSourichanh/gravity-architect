@@ -228,6 +228,16 @@ def init_workspace(
     return {"workspace": str(ws_root), "created": created, "updated": updated, "skipped": skipped}
 
 
+class _MissingTargetError(ValueError):
+    """Erreur structurée levée quand --add cible un chemin absent (avec suggestion frère éventuelle)."""
+
+    def __init__(self, message: str, *, target: str, suggested_path: str | None = None, suggestion: str | None = None) -> None:
+        super().__init__(message)
+        self.target = target
+        self.suggested_path = suggested_path
+        self.suggestion = suggestion
+
+
 def add_projects_to_workspace(
     workspace: Path,
     raw_targets: list[str],
@@ -235,6 +245,7 @@ def add_projects_to_workspace(
     preset: str | None = None,
     templates_dir: Path = TEMPLATES_DIR,
     timeout_s: float = 5.0,
+    allow_missing: bool = False,
 ) -> dict:
     """Ajoute de façon atomique, verrouillée et fail-closed des projets à un atelier existant."""
     raw_ws = workspace.expanduser()
@@ -279,6 +290,25 @@ def add_projects_to_workspace(
         pending_paths: set[Path] = set()
         for raw in raw_targets:
             pid, ppath, resolved = _parse_target_spec(raw, ws_root)
+            raw_spec = raw.split("=", 1)[1].strip() if "=" in raw else raw.strip()
+            if not allow_missing and not resolved.exists():
+                cand = Path(raw_spec).expanduser()
+                sib_rel = None
+                if not cand.is_absolute() and not raw_spec.startswith(("..", "../", "..\\")):
+                    if (ws_root.parent / cand).exists():
+                        sib_rel = f"../{raw_spec.lstrip('./\\\\')}"
+                    elif (Path.cwd().parent / cand).exists():
+                        sib_rel = _compute_portable_path((Path.cwd().parent / cand).resolve(), ws_root)
+                if sib_rel:
+                    sugg = f"{pid}={sib_rel}" if "=" in raw else sib_rel
+                    raise _MissingTargetError(
+                        f"Chemin projet introuvable ({resolved}), mais dépôt frère détecté : {sib_rel}. Relancez avec --add {sugg} (ou --allow-missing).",
+                        target=raw_spec, suggested_path=sib_rel, suggestion=f"--add {sugg}",
+                    )
+                raise _MissingTargetError(
+                    f"Chemin projet introuvable : {resolved}. Utilisez --allow-missing pour pré-enregistrer un dépôt futur.",
+                    target=raw_spec,
+                )
             if pid in existing_ids or pid in pending_ids:
                 raise ValueError(f"Doublon d'identifiant projet détecté : {pid}")
             if resolved in existing_paths or resolved in pending_paths:
@@ -324,6 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--scan-dir", type=Path, default=None, help="Dossier parent à scanner pour --discover (défaut : --workspace)")
     parser.add_argument("--json", action="store_true", help="Sortie JSON structurée (--discover, initialisation et erreurs)")
     parser.add_argument("--add", action="append", default=[], help="Ajoute un projet (<chemin> ou id=chemin) à un atelier existant (répétable)")
+    parser.add_argument("--allow-missing", action="store_true", help="Autorise --add sur un chemin absent (pré-enregistrement)")
     parser.add_argument("--name", default=None, help=f"Nom affiché de l'atelier dans ECOSYSTEM.md et projects.json (défaut : dérivé du dossier ou {DEFAULT_WORKSPACE_NAME})")
     parser.add_argument("--preset", choices=("generic", "antigravity-plugin"), default=None, help="Surcharge explicite du preset des projets (sinon auto-détecté)")
     parser.add_argument("--project", action="append", default=[], help="Déclare un projet initial au format id=chemin ou <chemin> (répétable)")
@@ -358,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.add:
-            add_res = add_projects_to_workspace(args.workspace, list(args.add), preset=args.preset)
+            add_res = add_projects_to_workspace(args.workspace, list(args.add), preset=args.preset, allow_missing=args.allow_missing)
             if args.run_sync:
                 ws_root = Path(add_res["workspace"])
                 run_sync(config_path=ws_root / "projects.json", offline=args.offline, concept_root=ws_root)
@@ -389,7 +420,14 @@ def main(argv: list[str] | None = None) -> int:
             run_sync(config_path=ws_resolved / "projects.json", offline=args.offline, concept_root=ws_resolved)
     except (OSError, ValueError, TimeoutError) as exc:
         if args.json:
-            print(json.dumps({"ok": False, "error": str(exc), "workspace": str(args.workspace.expanduser().resolve())}, ensure_ascii=False))
+            err_obj: dict[str, object] = {"ok": False, "error": str(exc), "workspace": str(args.workspace.expanduser().resolve())}
+            if isinstance(exc, _MissingTargetError):
+                err_obj["code"] = "missing_target"
+                err_obj["target"] = exc.target
+                if exc.suggested_path:
+                    err_obj["suggested_path"] = exc.suggested_path
+                    err_obj["suggestion"] = exc.suggestion
+            print(json.dumps(err_obj, ensure_ascii=False))
         else:
             print(f"[erreur] Initialisation impossible : {exc}", file=sys.stderr)
         return 1

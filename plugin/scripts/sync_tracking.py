@@ -91,7 +91,7 @@ def run_sync(
     config_path: Path, out_dir: Path | None = None, releases_override: int | None = None,
     offline: bool = False, save_raw: bool = False, gemini_home: Path | None = None,
     concept_root: Path | None = None, dry_run: bool = False, apply_docs: bool = True,
-    ack_editorial: bool = False, public_mode: bool | None = None, max_changelog_lines: int = 45,
+    ack_editorial: bool = False, close_metrics: bool = False, public_mode: bool | None = None, max_changelog_lines: int = 45,
 ) -> tuple[dict, dict]:
     """Exécute la synchronisation complète et retourne `(snapshot, delta)`."""
     if max_changelog_lines < 1:
@@ -159,7 +159,7 @@ def run_sync(
             _persist_sync_outputs(resolved_concept_root, snapshots_dir, editorial_state_path, watches_data, full_snapshot, delta, delta_md, next_editorial_state, effective_public=effective_public, mask_pairs=mask_pairs)
     if not dry_run:
         register_atelier(resolved_concept_root, workspace_name=str(cfg.get("workspace_name") or ""))
-        if ack_editorial:
+        if close_metrics:
             _maybe_close_gravity_metrics(resolved_concept_root, projects_data, gemini_home=gemini_home)
     return full_snapshot, delta
 
@@ -190,7 +190,7 @@ def _is_cid_sealed(store_dir: Path, cid: str) -> bool:
 
 
 def _maybe_close_gravity_metrics(concept_root: Path, projects_data: list[dict], *, gemini_home: Path | None = None) -> bool:
-    """Clôture best-effort silencieuse de gravity-metrics sur --ack-editorial quand le WIP est propre."""
+    """Clôture best-effort silencieuse opt-in (`--close-metrics`) de gravity-metrics quand le WIP est propre."""
     if any(isinstance(w := p.get("wip"), dict) and (w.get("code_wip_count", 0) > 0 or (w.get("is_dirty") and not w.get("runtime_only_wip"))) for p in projects_data if isinstance(p, dict)):
         return False
     env_mh, env_gh = (str(os.environ.get("GRAVITY_METRICS_HOME") or "").strip(), str(os.environ.get("GRAVITY_HOME") or "").strip()) if gemini_home is None else ("", "")
@@ -220,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
         (("--save-raw",), {"action": "store_true", "help": "Enregistre raw/changelog.md"}), (("--check", "--dry-run"), {"dest": "dry_run", "action": "store_true", "help": "Dry-run sans écriture"}),
         (("--no-apply-docs",), {"action": "store_true", "help": "Désactive les blocs AUTO"}), (("--ack-editorial",), {"action": "store_true", "help": "Acquitte les cibles éditoriales"}),
         (("--print-delta",), {"action": "store_true", "help": "Affiche delta Markdown"}), (("--max-stdout-bytes",), {"type": int, "default": 8192, "help": "Seuil stdout --print-delta"}),
-        (("--max-changelog-lines",), {"type": int, "default": 45, "help": "Lignes max CHANGELOG.md"}),
+        (("--max-changelog-lines",), {"type": int, "default": 45, "help": "Lignes max CHANGELOG.md"}), (("--close-metrics",), {"action": "store_true", "help": "Clôture gravity-metrics si WIP propre (opt-in)"}),
     ):
         p.add_argument(*flags, **kw)
     return p
@@ -235,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         detected_root, config_path = resolve_workspace_root(config_arg=args.config, workspace_arg=args.workspace)
         concept_root = args.concept_root if args.concept_root is not None else detected_root
         out_dir = args.out_dir if args.out_dir is not None else (concept_root / "tracking")
-        snapshot, delta = run_sync(config_path=config_path, out_dir=out_dir, releases_override=args.releases, offline=args.offline, save_raw=args.save_raw, concept_root=concept_root, dry_run=args.dry_run, apply_docs=not args.no_apply_docs, ack_editorial=args.ack_editorial, max_changelog_lines=args.max_changelog_lines)
+        snapshot, delta = run_sync(config_path=config_path, out_dir=out_dir, releases_override=args.releases, offline=args.offline, save_raw=args.save_raw, concept_root=concept_root, dry_run=args.dry_run, apply_docs=not args.no_apply_docs, ack_editorial=args.ack_editorial, close_metrics=args.close_metrics, max_changelog_lines=args.max_changelog_lines)
     except (OSError, json.JSONDecodeError, ValueError, KeyError, TimeoutError) as exc:
         print(f"[erreur] Synchronisation impossible : {exc}", file=sys.stderr)
         return 1

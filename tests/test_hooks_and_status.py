@@ -350,7 +350,6 @@ class TestAtelierStatus(unittest.TestCase):
                 json.dumps({"lastUserInput": "/gravity-architect", "invocationNum": False}),
                 json.dumps({"lastUserInput": "/gravity-architect sync"}),
                 json.dumps({"lastUserInput": "/gravity-architect init"}),
-                json.dumps({"lastUserInput": "/gravity-architect frame new feature"}),
                 json.dumps({"lastUserInput": "/gravity"}),
                 json.dumps({"lastUserInput": "Hello Architect"}),
             ]
@@ -364,6 +363,23 @@ class TestAtelierStatus(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
                 self.assertEqual(json.loads(proc.stdout.strip()), {})
                 self.assertFalse(reg_path.exists())
+
+            proc_inst = _run_hook(
+                json.dumps({"lastUserInput": "/gravity-architect frame new feature"}),
+                cwd=ws,
+                fake_home=fake_home,
+                arch_home=arch_home,
+            )
+            self.assertEqual(proc_inst.returncode, 0, msg=proc_inst.stderr or proc_inst.stdout)
+            inst_out = json.loads(proc_inst.stdout.strip())
+            self.assertNotIn("terminationBehavior", inst_out)
+            inst_msg = (inst_out["injectSteps"][0].get("systemMessage") or {}).get("systemMessage") or ""
+            self.assertIn("active_specs", inst_msg)
+            self.assertIn("active_tasks", inst_msg)
+            self.assertIn("dirty_repos", inst_msg)
+            self.assertIn("specs/", inst_msg)
+            self.assertIn("tasks/", inst_msg)
+            self.assertFalse(reg_path.exists())
 
     def test_atelier_status_projects_list_and_compact_pre_invocation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

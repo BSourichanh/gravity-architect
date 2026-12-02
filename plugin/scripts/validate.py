@@ -19,6 +19,7 @@ if str(PLUGIN_ROOT_DEFAULT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT_DEFAULT))
 
 from _shared import validator_core  # noqa: E402
+from _shared.path_safety import is_symlink_or_junction  # noqa: E402
 from _shared.validator_core import (  # noqa: E402
     Report,
     ValidatorConfig,
@@ -211,6 +212,42 @@ def _extra_architect_checks(root: Path, report: Report) -> None:
     _run_e2e_dry_run(root, report)
 
 
+def validate_workspace(ws_root: Path, report: Report) -> None:
+    """Validate a plugin directory, plugin repo root, or initialized Gravity Architect workshop."""
+    if is_symlink_or_junction(ws_root) or not ws_root.is_dir():
+        report.error(f"Workspace introuvable ou symlink interdit : {ws_root}")
+        return
+    if (ws_root / "plugin.json").is_file():
+        validate_plugin(ws_root, report)
+        return
+    if (ws_root / "plugin" / "plugin.json").is_file():
+        validate_plugin(ws_root / "plugin", report)
+        return
+    cfg_path = ws_root / "projects.json"
+    if not cfg_path.is_file():
+        report.error(f"Aucun plugin (plugin.json) ni atelier (projects.json) détecté dans {ws_root}.")
+        return
+    if (raw := check_utf8_no_bom_lf(cfg_path, "projects.json", report, max_bytes=None)) is None:
+        return
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        report.error(f"projects.json invalide : {exc}")
+        return
+    if not isinstance(data, dict) or not isinstance(data.get("schema_version"), int) or not isinstance(data.get("projects"), list):
+        report.error("projects.json doit être un objet avec 'schema_version' (int) et 'projects' (list).")
+        return
+    if (agents_md := ws_root / "AGENTS.md").is_file():
+        check_utf8_no_bom_lf(agents_md, "AGENTS.md", report, max_bytes=2500)
+    if (eco_md := ws_root / "ECOSYSTEM.md").is_file():
+        check_utf8_no_bom_lf(eco_md, "ECOSYSTEM.md", report, max_bytes=None)
+    from core.delta import collect_atelier_hygiene_alerts  # noqa: E402
+
+    for alert in collect_atelier_hygiene_alerts(ws_root, ignore_missing_targets={"tracking/snapshots/ecosystem_snapshot.md"}):
+        report.warn(alert)
+    report.info(f"Atelier valide : {ws_root}")
+
+
 _BASE_CFG = ValidatorConfig(
     plugin_root=PLUGIN_ROOT_DEFAULT,
     expected_plugin_name="gravity-architect",
@@ -226,6 +263,7 @@ _BASE_CFG = ValidatorConfig(
     skill_max_bytes=6000,
     repo_agents_max_bytes=2500,
     extra_check_fn=_extra_architect_checks,
+    workspace_validator_fn=validate_workspace,
 )
 
 

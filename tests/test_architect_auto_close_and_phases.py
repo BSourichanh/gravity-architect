@@ -76,6 +76,8 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                 )
                 with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-abc-123"}, clear=False):
                     sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
+                    self.assertFalse(log_path.exists())
+                    sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
                 self.assertTrue(log_path.is_file())
                 argv1 = json.loads(log_path.read_text(encoding="utf-8"))["argv"]
                 self.assertEqual(argv1, ["archive", "conv-abc-123", "--workspace", str(ws.resolve())])
@@ -91,6 +93,8 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                 )
                 with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-abc-123"}, clear=False):
                     sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
+                    self.assertFalse(log_path.exists())
+                    sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
                 argv2 = json.loads(log_path.read_text(encoding="utf-8"))["argv"]
                 self.assertEqual(argv2, ["archive", "conv-abc-123", "--workspace", str(ws.resolve()), "--update-sealed"])
                 self.assertNotIn("--force", argv2)
@@ -103,7 +107,7 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                 )
                 env_no_cid = {k: v for k, v in os.environ.items() if k != "ANTIGRAVITY_CONVERSATION_ID"}
                 with mock.patch.dict(os.environ, env_no_cid, clear=True):
-                    sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
+                    sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
                 argv3 = json.loads(log_path.read_text(encoding="utf-8"))["argv"]
                 self.assertEqual(argv3, ["archive", "cap-xyz-999", "--workspace", str(ws.resolve())])
 
@@ -116,7 +120,7 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                     encoding="utf-8",
                 )
                 with mock.patch.dict(os.environ, env_no_cid, clear=True):
-                    sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
+                    sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
                 argv4 = json.loads(log_path.read_text(encoding="utf-8"))["argv"]
                 self.assertEqual(argv4, ["archive", "cap-xyz-999", "--workspace", str(ws.resolve()), "--update-sealed"])
 
@@ -148,12 +152,12 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                     encoding="utf-8",
                 )
                 self.assertEqual(sync_tracking._resolve_metrics_cid(metrics_store, ws_other.name), "")
-                sync_tracking.run_sync(config_path=ws_other / "projects.json", concept_root=ws_other, offline=True, ack_editorial=True, gemini_home=g_home)
+                sync_tracking.run_sync(config_path=ws_other / "projects.json", concept_root=ws_other, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
                 self.assertFalse(log_path.exists())
 
                 # 2. Case-insensitive project match still resolves & closes
                 self.assertEqual(sync_tracking._resolve_metrics_cid(metrics_store, ws_case.name), "cap-gw-1")
-                sync_tracking.run_sync(config_path=ws_case / "projects.json", concept_root=ws_case, offline=True, ack_editorial=True, gemini_home=g_home)
+                sync_tracking.run_sync(config_path=ws_case / "projects.json", concept_root=ws_case, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
                 self.assertTrue(log_path.is_file())
                 self.assertEqual(json.loads(log_path.read_text(encoding="utf-8"))["argv"][:2], ["archive", "cap-gw-1"])
 
@@ -214,21 +218,21 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
             }):
                 init_workspace.init_workspace(ws, name="Atelier WIP", projects=[("demo", "../demo", repo)])
 
-                # dry_run=True or ack_editorial=False -> never invoke metrics
-                sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, dry_run=True, gemini_home=g_home)
-                sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=False, gemini_home=g_home)
+                # dry_run=True or close_metrics=False -> never invoke metrics
+                sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=True, dry_run=True, gemini_home=g_home)
+                sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=False, gemini_home=g_home)
                 self.assertFalse(log_path.exists())
 
-                # Dirty code WIP -> never invoke metrics even with ack_editorial=True
+                # Dirty code WIP -> never invoke metrics even with close_metrics=True
                 (repo / "dirty.py").write_text("x = 1\n", encoding="utf-8")
-                sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
+                sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
                 self.assertFalse(log_path.exists())
 
                 # Runtime-only WIP (.agents/) -> treated as clean, triggers metrics
                 (repo / "dirty.py").unlink()
                 (repo / ".agents").mkdir(exist_ok=True)
                 (repo / ".agents" / "state.json").write_text("{}\n", encoding="utf-8")
-                sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
+                sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
                 self.assertTrue(log_path.is_file())
 
     def test_missing_plugin_cid_or_cli_error_is_silent_best_effort(self) -> None:
@@ -245,7 +249,7 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                 err_buf, out_buf = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(out_buf):
                     with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-missing"}):
-                        sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
+                        sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
                 self.assertEqual(err_buf.getvalue(), "")
                 self.assertEqual(out_buf.getvalue(), "")
 
@@ -264,7 +268,7 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                 with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(out_buf):
                     with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-fail"}):
                         with mock.patch.object(sync_tracking.subprocess, "run", wraps=sync_tracking.subprocess.run) as spy_run:
-                            sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
+                            sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
                 self.assertTrue(spy_run.called)
                 self.assertIs(spy_run.call_args.kwargs.get("shell"), False)
                 self.assertEqual(err_buf.getvalue(), "")
@@ -273,7 +277,7 @@ class TestArchitectAutoCloseAndPhases(unittest.TestCase):
                 # 3. Subprocess timeout -> silent non-blocking
                 with mock.patch.object(sync_tracking.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="cli.py", timeout=10)):
                     with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-timeout"}):
-                        sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, gemini_home=g_home)
+                        sync_tracking.run_sync(config_path=ws / "projects.json", concept_root=ws, offline=True, ack_editorial=True, close_metrics=True, gemini_home=g_home)
 
     def test_dashboard_provider_cycle_phases_and_current_phase_ro(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
