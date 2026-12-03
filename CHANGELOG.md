@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **[TASK-UX-11-W2D] Support `continuous`, nudge `/compact` & module `_shared/token_efficiency.py` (`SPEC-UX-11`):**
+  - Projection SSOT de `plugin/_shared/token_efficiency.py` et mise à jour de `plugin/.shared_manifest.json` depuis `gravity/shared/gravity_shared`.
+  - Détection lecture seule bornée dans `plugin/hooks/pre_invocation_architect.py` de `session_mode == "continuous"` via `active_captures.json` (`[Gravity Architect - Mode Continu]` sans imposer le stepper séquentiel 4 phases) et lecture bornée (`<= 64 Ko`) de la fin du transcript actif pour suggérer `/compact` entre jalons si `last_context_tokens >= 250_000` ou `auto_compact_count >= 1`.
+  - Couverture unitaire dédiée dans `tests/test_pre_invocation_architect.py`.
 - **[TASK-UX-29] Collecte RO & SPI-1 des worktrees secondaires actifs (`SPEC-UX-10`):**
   - Nouveau helper lecture seule `collect_project_worktrees(repo_dir)` dans `plugin/core/git_collector.py` (`git -C <repo> worktree list --porcelain` avec timeout `<= 2 s`, borné à `<= 12` worktrees secondaires hors checkout principal, exposant `path`, `branch`, `head`, `dirty`).
   - Exposition de `worktrees` par projet dans `plugin/scripts/dashboard_provider.py` (`get_architect_view` / `build_architect_payload`) en respectant `MAX_PAYLOAD_BYTES` via `_enforce_payload_budget()`.
@@ -27,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Documentation de l'auto-clôture hybride dans `SKILL.md` et `references/workflows-and-hygiene.md` et couverture unitaire dédiée dans `tests/test_architect_auto_close_and_phases.py`.
 
 ### Changed
+- **[TASK-UX-11-W2D] Hygiène contexte dans `SKILL.md` et normalisation `human approval` (`SPEC-UX-11`):**
+  - Ajout dans `plugin/skills/gravity-architect/SKILL.md` (`<= 6 000 B`) des règles de délégation des lectures code/tests/`.png` vers `research`/`/swarm`, de batching Diaulos par jalon et d'évitement des timers `schedule` `240–300 s`, avec remplacement des mentions `Porte 6` par `human approval` et mise à jour de `tests/test_cli_and_hooks.py`.
 - **[TASK-UX-27] Clôture `gravity-metrics` opt-in, `--add` frère *fail-closed* & documentation userflows (`SPEC-UX-10`):**
   - Suppression du déclenchement implicite de `_maybe_close_gravity_metrics()` sur `--ack-editorial` seul dans `plugin/scripts/sync_tracking.py` (désormais strictement opt-in via `close_metrics=True` / `--close-metrics`).
   - Contrôle d'existence du chemin avant écriture de `projects.json` dans `plugin/scripts/init_workspace.py::add_projects_to_workspace` : échec *fail-closed* avec erreur structurée proposant `../<arg>` si présent en frère (`--allow-missing` opt-in).

@@ -269,8 +269,9 @@ class TestCliAndHooksTaskUx27(unittest.TestCase):
             self.assertFalse((arch_home / "ateliers.json").exists())
 
         skill_txt = (PLUGIN_ROOT / "skills" / "gravity-architect" / "SKILL.md").read_text(encoding="utf-8")
-        for required in ("<PLUGIN_DIR>/core/waves.py", "Cycle Atelier", "Session continue", "Porte 6", "--close-metrics"):
+        for required in ("<PLUGIN_DIR>/core/waves.py", "Cycle Atelier", "Session continue", "human approval", "--close-metrics"):
             self.assertIn(required, skill_txt)
+        self.assertNotIn("Porte 6", skill_txt)
 
 
 if __name__ == "__main__":
