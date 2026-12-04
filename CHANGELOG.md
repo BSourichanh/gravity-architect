@@ -41,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Extension de `validate_waves(..., strict_blast_radius=False)` et ajout de `--strict-blast-radius` en CLI (`warnings` non bloquants par défaut, bascule en `errors` sous `--strict-blast-radius`), tout en maintenant `plugin/core/waves.py <= 650` lignes.
 
 ### Fixed
+- **[TASK-ARCH-04] Optimisation ROI de `plugin/core/waves.py` (`SPEC-ARCH-03`, `CODE-04-18`):**
+  - Exclusion des fichiers de plomberie et assets sans logique métier (`__init__.py`, `.gitignore`, `.gitattributes`, `.editorconfig`, `.shared_manifest.json`, `.svg`/`.png`/`.ico`/`.webp`) du quota `<= 5` fichiers code dans `is_non_code_file` (les `.py` métier et manifests structurants restent comptés).
+  - Ancres hybrides (`::` ou `~L`) rendues optionnelles dans `validate_waves` uniquement pour les fichiers code créés de zéro dans un `repo_root` résolu (avec garde anti-traversée `..` et anti-symlink `_shared.path_safety`), tout en restant obligatoires pour les fichiers existants.
+  - Propagation de `strict_blast_radius` dans `export_wave` et `--export-wave` (`CODE-04-18`), avec tests dédiés dans `tests/test_waves.py`.
 - **[TASK-AUD-11] Lecteur `_shared.metrics_captures`, symlinks pré-`.resolve()`, blast radius AST & `sig_parts` worktrees (`SPEC-AUD-02`):**
   - Délégation de la lecture RO bornée d'`active_captures.json` et `history.jsonl` vers `plugin/_shared/metrics_captures.py` dans `plugin/hooks/pre_invocation_architect.py` et `plugin/scripts/sync_tracking.py`, avec suppression de `GRAVITY_METRICS_HOME` et `GRAVITY_HOME` dans l'environnement sous-processus quand `gemini_home` est fourni, et passage de `cwd=hook_cwd` à `atelier_status.collect_atelier_status()` sur `/gravity-architect` nu.
   - Validation `is_symlink_or_junction` sur `Path` brut avant `.resolve()` dans `plugin/core/waves.py` (`_extract_project_specs`, `_extract_known_project_ids`, `_load_spec_index`, `export_wave`, `main`) et `plugin/hooks/pre_invocation_architect.py` (`_collect_instruction_state`).

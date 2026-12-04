@@ -13,42 +13,58 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from _shared.atomic_io import write_json_atomic  # noqa: E402
-from _shared.path_safety import is_symlink_or_junction  # noqa: E402
+from _shared.path_safety import (  # noqa: E402
+    ensure_no_symlink_or_junction_under, is_symlink_or_junction, validate_rel_member_path,
+)
 try:
     from core.code_graph import evaluate_waves_blast_radius  # noqa: E402
 except ImportError:  # pragma: no cover
     from .code_graph import evaluate_waves_blast_radius  # noqa: E402
 from core.io_utils import (  # noqa: E402
-    HYBRID_ANCHOR_RE,
-    configure_utf8_stdio,
-    load_config,
-    normalize_target_file,
-    resolve_workspace_root,
-    scan_md_dir,
+    HYBRID_ANCHOR_RE, configure_utf8_stdio, load_config, normalize_target_file, resolve_workspace_root, scan_md_dir,
 )
 
 MAX_CODE_FILES_PER_TASK = 5
 WAVE_PLAN_SCHEMA_VERSION = "wave_plan_v1"
 ALLOWED_WORKFLOW_PROFILES = frozenset({"quick", "standard", "deep"})
 BLOCKED_EXPORT_STATUSES = frozenset({"draft", "done", "archived", "cancelled"})
+BOILERPLATE_FILENAMES = frozenset({"__init__.py", ".gitignore", ".gitattributes", ".editorconfig", ".shared_manifest.json"})
+NON_CODE_ASSET_EXTS = (".svg", ".png", ".ico", ".webp")
 
 
 def is_non_code_file(path_str: str) -> bool:
-    """Retourne True pour les docs (`.md/.rst/.txt/docs/`) et tests (`tests//test_/_test./.test./.spec.`)."""
+    """Retourne True pour docs, tests, plomberie (`__init__.py`, dot-configs, manifest shared) et assets image."""
     p = normalize_target_file(path_str).lower()
     if not p:
         return False
     name = p.rsplit("/", 1)[-1]
     if p.endswith((".md", ".rst", ".txt")) or p.startswith("docs/") or "/docs/" in p:
         return True
+    if name in BOILERPLATE_FILENAMES or p.endswith(NON_CODE_ASSET_EXTS):
+        return True
     return p.startswith("tests/") or "/tests/" in p or name.startswith("test_") or any(
         tok in name for tok in ("_test.", ".test.", ".spec.")
     )
 
 
-def _resolve_self_atelier_spec(
-    projects_cfg: dict | list | set | tuple | None, base_dir: Path | None
-) -> dict[str, dict]:
+def _is_new_target_file(norm_path: str, repo_root: Path | None) -> bool:
+    """Retourne True uniquement si un dépôt cible résolu n'existe pas ou ne contient pas encore `norm_path`."""
+    if not isinstance(repo_root, Path) or is_symlink_or_junction(repo_root):
+        return False
+    try:
+        safe_rel = validate_rel_member_path(norm_path, label="target_file")
+    except ValueError:
+        return False
+    if not repo_root.is_dir():
+        return True
+    try:
+        safe_cand = ensure_no_symlink_or_junction_under(repo_root, repo_root / safe_rel)
+    except ValueError:
+        return False
+    return not safe_cand.exists()
+
+
+def _resolve_self_atelier_spec(projects_cfg: dict | list | set | tuple | None, base_dir: Path | None) -> dict[str, dict]:
     """Retourne les entrées projet auto-référencées de l'atelier (`atelier_id` / `base_dir.name`)."""
     if not isinstance(projects_cfg, dict):
         return {}
@@ -59,10 +75,7 @@ def _resolve_self_atelier_spec(
     if base_dir is not None and base_dir.name and base_dir.name not in self_ids:
         self_ids.append(base_dir.name)
     resolved_dir = base_dir.resolve() if (base_dir is not None and not is_symlink_or_junction(base_dir)) else None
-    return {
-        sid: {"id": sid, "path": ".", "repo_root": resolved_dir, "default_dev_branch": dev_default}
-        for sid in self_ids
-    }
+    return {sid: {"id": sid, "path": ".", "repo_root": resolved_dir, "default_dev_branch": dev_default} for sid in self_ids}
 
 
 def _extract_project_specs(
@@ -132,10 +145,7 @@ def _is_archived_spec_path(norm_path: str) -> bool:
 
 
 def _load_spec_index(
-    workspace_root: Path | None,
-    specs_dir: Path | None,
-    spec_map: dict[str, dict] | None,
-    require_spec: bool | None,
+    workspace_root: Path | None, specs_dir: Path | None, spec_map: dict[str, dict] | None, require_spec: bool | None,
 ) -> tuple[bool, Path | None, Path | None, Path | None, dict[str, dict], dict[str, dict]]:
     raw_ws = workspace_root.expanduser() if workspace_root is not None else None
     _reject_symlink_arg(raw_ws, "workspace_root")
@@ -191,13 +201,8 @@ def _load_spec_index(
 
 
 def _resolve_spec_for_task(
-    raw_source: str,
-    *,
-    ws_resolved: Path | None,
-    resolved_specs_dir: Path | None,
-    scan_root: Path | None,
-    active_by_key: dict[str, dict],
-    archived_by_key: dict[str, dict],
+    raw_source: str, *, ws_resolved: Path | None, resolved_specs_dir: Path | None,
+    scan_root: Path | None, active_by_key: dict[str, dict], archived_by_key: dict[str, dict],
 ) -> tuple[str, dict | None]:
     norm = normalize_target_file(raw_source)
     if not norm:
@@ -229,14 +234,9 @@ def _resolve_spec_for_task(
 
 
 def validate_waves(
-    tasks: list[dict],
-    projects_cfg: dict | list | set | tuple | None = None,
-    *,
-    workspace_root: Path | None = None,
-    specs_dir: Path | None = None,
-    spec_map: dict[str, dict] | None = None,
-    require_spec: bool | None = None,
-    strict_blast_radius: bool = False,
+    tasks: list[dict], projects_cfg: dict | list | set | tuple | None = None, *,
+    workspace_root: Path | None = None, specs_dir: Path | None = None,
+    spec_map: dict[str, dict] | None = None, require_spec: bool | None = None, strict_blast_radius: bool = False,
 ) -> dict:
     """Valide un lot de tasks selon les règles fail-closed (vagues, fichiers, DAG, ancres, <= 5 code, Spec)."""
     errors: list[str] = []
@@ -312,10 +312,13 @@ def validate_waves(
             errors.append(
                 f"Task `{tid}` : {len(code_files)} fichiers code cibles > plafond {MAX_CODE_FILES_PER_TASK} (hors tests/docs)."
             )
+        proj_spec = project_specs.get(target_proj) if isinstance(project_specs, dict) else None
+        target_repo_root = proj_spec.get("repo_root") if isinstance(proj_spec, dict) else None
         for cf in code_files:
             file_anchors = norm_anchors.get(cf) or []
             if not any(HYBRID_ANCHOR_RE.search(a) for a in file_anchors):
-                errors.append(f"Task `{tid}` : ancre hybride (`::` ou `~L`) manquante pour le fichier code `{cf}`.")
+                if not _is_new_target_file(cf, target_repo_root):
+                    errors.append(f"Task `{tid}` : ancre hybride (`::` ou `~L`) manquante pour le fichier code `{cf}`.")
 
         deps = [
             str(d).strip()[:-3] if str(d).strip().endswith(".md") else str(d).strip()
@@ -445,33 +448,21 @@ def _resolve_task_plan_file(task: dict, tid: str, *, workspace_root: Path, tasks
 
 
 def export_wave(
-    tasks: list[dict],
-    wave: int,
-    *,
-    workspace_root: Path,
-    projects_cfg: dict | list | None = None,
-    tasks_dir: Path | None = None,
-    specs_dir: Path | None = None,
-    spec_map: dict[str, dict] | None = None,
-    require_spec: bool | None = None,
+    tasks: list[dict], wave: int, *, workspace_root: Path, projects_cfg: dict | list | None = None,
+    tasks_dir: Path | None = None, specs_dir: Path | None = None, spec_map: dict[str, dict] | None = None,
+    require_spec: bool | None = None, strict_blast_radius: bool = False,
 ) -> dict:
     """Compile une vague validée en manifeste JSON `wave_plan_v1` (fail-closed)."""
     if not isinstance(wave, int) or isinstance(wave, bool) or wave < 1:
         raise ValueError(f"Numéro de vague invalide ({wave!r}, entier >= 1 requis).")
-
     _reject_symlink_arg(workspace_root, "workspace_root")
     ws_resolved = workspace_root.expanduser().resolve()
     project_specs = _extract_project_specs(projects_cfg, base_dir=ws_resolved)
     if project_specs is None:
         raise ValueError("Configuration `projects.json` manquante pour résoudre `repo_root`.")
-
     validation = validate_waves(
-        tasks,
-        projects_cfg=projects_cfg,
-        workspace_root=ws_resolved,
-        specs_dir=specs_dir,
-        spec_map=spec_map,
-        require_spec=require_spec,
+        tasks, projects_cfg=projects_cfg, workspace_root=ws_resolved,
+        specs_dir=specs_dir, spec_map=spec_map, require_spec=require_spec, strict_blast_radius=strict_blast_radius,
     )
     if not validation["ok"]:
         raise ValueError("Validation des vagues échouée : " + " ; ".join(validation["errors"]))
@@ -600,7 +591,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.export_wave is not None:
             payload = export_wave(
-                tasks, args.export_wave, workspace_root=concept_root, projects_cfg=projects_cfg, tasks_dir=tasks_dir
+                tasks, args.export_wave, workspace_root=concept_root,
+                projects_cfg=projects_cfg, tasks_dir=tasks_dir, strict_blast_radius=args.strict_blast_radius,
             )
             serialized = json.dumps(payload, indent=2, ensure_ascii=False)
             if args.out is not None:

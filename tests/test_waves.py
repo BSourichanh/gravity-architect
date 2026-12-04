@@ -830,6 +830,175 @@ class TestWavesValidation(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("symlink", err_buf.getvalue().lower())
 
+    def test_is_non_code_file_excludes_boilerplate_and_assets_keeps_manifests(self) -> None:
+        for rel in (
+            "plugin/core/__init__.py",
+            "__init__.py",
+            ".gitignore",
+            ".gitattributes",
+            ".editorconfig",
+            "plugin/.shared_manifest.json",
+            "plugin/assets/logo.svg",
+            "docs/shot.png",
+            "favicon.ico",
+            "hero.webp",
+        ):
+            self.assertTrue(waves.is_non_code_file(rel), f"Expected boilerplate/asset excluded: {rel}")
+
+        for rel in (
+            "plugin/plugin.json",
+            "plugin/config/module.json",
+            "plugin/mcp_config.json",
+            "plugin/hooks/hooks.json",
+            "plugin/core/models.py",
+        ):
+            self.assertFalse(waves.is_non_code_file(rel), f"Expected kept in code quota: {rel}")
+
+        task = _make_task(
+            "t-ui-init",
+            wave=1,
+            target_project="alpha",
+            target_files=[
+                ".gitattributes",
+                ".gitignore",
+                "plugin/.shared_manifest.json",
+                "plugin/assets/logo.svg",
+                "plugin/core/__init__.py",
+                "plugin/plugin.json",
+                "plugin/config/module.json",
+                "install.py",
+                "plugin/scripts/validate.py",
+                "plugin/core/models.py",
+            ],
+            anchors={
+                "plugin/plugin.json": ["plugin/plugin.json (~L1)"],
+                "plugin/config/module.json": ["plugin/config/module.json (~L1)"],
+                "install.py": ["install.py::main"],
+                "plugin/scripts/validate.py": ["plugin/scripts/validate.py::validate_plugin"],
+                "plugin/core/models.py": ["plugin/core/models.py::Model"],
+            },
+        )
+        res = waves.validate_waves([task], projects_cfg={"projects": [{"id": "alpha"}]})
+        self.assertTrue(res["ok"], res["errors"])
+
+    def test_anchor_optional_only_for_new_files_in_resolved_repo_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "atelier"
+            ws.mkdir()
+            repo = root / "alpha"
+            repo.mkdir()
+            (repo / "src").mkdir()
+            (repo / "src" / "existing.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "src" / "outside.py").write_text("y = 2\n", encoding="utf-8")
+
+            cfg_existing = {"projects": [{"id": "alpha", "path": "../alpha"}]}
+            res_new = waves.validate_waves(
+                [_make_task("t-new", wave=1, target_project="alpha", target_files=["src/brand_new.py"], anchors={})],
+                projects_cfg=cfg_existing,
+                workspace_root=ws,
+            )
+            self.assertTrue(res_new["ok"], res_new["errors"])
+
+            res_existing_no_anchor = waves.validate_waves(
+                [_make_task("t-ex", wave=1, target_project="alpha", target_files=["src/existing.py"], anchors={})],
+                projects_cfg=cfg_existing,
+                workspace_root=ws,
+            )
+            self.assertFalse(res_existing_no_anchor["ok"])
+            self.assertTrue(any("ancre hybride" in e and "src/existing.py" in e for e in res_existing_no_anchor["errors"]))
+
+            res_traversal = waves.validate_waves(
+                [_make_task("t-trav", wave=1, target_project="alpha", target_files=["../never_exists.py"], anchors={})],
+                projects_cfg=cfg_existing,
+                workspace_root=ws,
+            )
+            self.assertFalse(res_traversal["ok"])
+            self.assertTrue(any("ancre hybride" in e for e in res_traversal["errors"]))
+
+            for bad_rel in ("/abs.py", "C:drive_rel.py", "src/../new.py"):
+                res_bad_rel = waves.validate_waves(
+                    [_make_task("t-bad-rel", wave=1, target_project="alpha", target_files=[bad_rel], anchors={})],
+                    projects_cfg=cfg_existing,
+                    workspace_root=ws,
+                )
+                self.assertFalse(res_bad_rel["ok"], bad_rel)
+                self.assertTrue(any("ancre hybride" in e for e in res_bad_rel["errors"]), res_bad_rel["errors"])
+
+            res_no_root = waves.validate_waves(
+                [_make_task("t-noroot", wave=1, target_project="alpha", target_files=["src/brand_new.py"], anchors={})],
+                projects_cfg={"projects": [{"id": "alpha"}]},
+                workspace_root=ws,
+            )
+            self.assertFalse(res_no_root["ok"])
+            self.assertTrue(any("ancre hybride" in e for e in res_no_root["errors"]))
+
+            cfg_uninit_repo = {"projects": [{"id": "alpha", "path": "../not_yet_created"}]}
+            res_uninit = waves.validate_waves(
+                [_make_task("t-uninit", wave=1, target_project="alpha", target_files=["plugin/core/new_mod.py"], anchors={})],
+                projects_cfg=cfg_uninit_repo,
+                workspace_root=ws,
+            )
+            self.assertTrue(res_uninit["ok"], res_uninit["errors"])
+
+            res_uninit_bad = waves.validate_waves(
+                [_make_task("t-uninit-bad", wave=1, target_project="alpha", target_files=["C:evil.py"], anchors={})],
+                projects_cfg=cfg_uninit_repo,
+                workspace_root=ws,
+            )
+            self.assertFalse(res_uninit_bad["ok"])
+            self.assertTrue(any("ancre hybride" in e for e in res_uninit_bad["errors"]))
+
+            sym_dir = repo / "sym_sub"
+            sym_leaf = repo / "src" / "sym.py"
+            try:
+                sym_dir.symlink_to(root, target_is_directory=True)
+                sym_leaf.symlink_to(repo / "src" / "outside.py")
+            except (OSError, NotImplementedError):
+                sym_dir = None
+                sym_leaf = None
+            if sym_dir is not None and sym_leaf is not None:
+                res_sym = waves.validate_waves(
+                    [_make_task("t-sym", wave=1, target_project="alpha", target_files=["sym_sub/new.py", "src/sym.py"], anchors={})],
+                    projects_cfg=cfg_existing,
+                    workspace_root=ws,
+                )
+                self.assertFalse(res_sym["ok"])
+                self.assertTrue(any("ancre hybride" in e and "sym_sub/new.py" in e for e in res_sym["errors"]))
+                self.assertTrue(any("ancre hybride" in e and "src/sym.py" in e for e in res_sym["errors"]))
+
+    def test_export_wave_propagates_strict_blast_radius_cli_and_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "atelier"
+            (ws / "specs").mkdir(parents=True)
+            (ws / "tasks").mkdir(parents=True)
+            (ws / "ECOSYSTEM.md").write_text("# Eco\n", encoding="utf-8")
+            repo = root / "alpha"
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "core.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+            (repo / "src" / "caller.py").write_text("from src.core import run\n\ndef entry():\n    return run()\n", encoding="utf-8")
+            cfg = {"schema_version": 6, "projects": [{"id": "alpha", "path": "../alpha"}]}
+            (ws / "projects.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (ws / "specs" / "2026-12-04-br.md").write_text("# S\n- **Spec ID :** `SPEC-BR-1`\n- **Statut :** `validated`\n", encoding="utf-8")
+            (ws / "tasks" / "2026-12-04-w1-br.md").write_text(
+                "# T\n- **Task ID :** `TASK-BR-1`\n- **Spec ID :** `SPEC-BR-1`\n- **Spec source :** `specs/2026-12-04-br.md`\n"
+                "- **Acceptance Criteria Covered :** `AC-1`\n- **Date / Statut :** `2026-12-04` — `ready`\n"
+                "- **Vague :** `1`\n- **Dépôt cible :** `alpha`\n\n## Ancres exactes\n- `src/core.py::run (~L1-L2)`\n",
+                encoding="utf-8",
+            )
+            tasks = io_utils.scan_md_dir(ws / "tasks", ws)
+            exported = waves.export_wave(tasks, 1, workspace_root=ws, projects_cfg=cfg, strict_blast_radius=False)
+            self.assertEqual(exported["wave"], 1)
+            with self.assertRaises(ValueError):
+                waves.export_wave(tasks, 1, workspace_root=ws, projects_cfg=cfg, strict_blast_radius=True)
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = waves.main(["--export-wave", "1", "--workspace", str(ws), "--strict-blast-radius"])
+            self.assertEqual(rc, 1)
+            self.assertIn("src/caller.py", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
