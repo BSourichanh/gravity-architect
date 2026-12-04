@@ -41,7 +41,7 @@ def _normalize_rel_path(raw: str) -> str:
     return cleaned.lstrip("/")
 
 
-def _iter_python_files(repo_root: Path, exclude_dirs: frozenset[str]) -> tuple[Path, list[str]]:
+def _iter_python_files(repo_root: Path, exclude_dirs: frozenset[str], *, exclude_tests: bool = False) -> tuple[Path, list[str]]:
     """Liste les fichiers `.py` internes en ignorant et refusant symlinks/junctions."""
     raw = Path(repo_root).expanduser()
     if is_symlink_or_junction(raw):
@@ -55,9 +55,10 @@ def _iter_python_files(repo_root: Path, exclude_dirs: frozenset[str]) -> tuple[P
     rel_files: list[str] = []
     for dirpath, dirs, files in os.walk(resolved, topdown=True, followlinks=False):
         cur_dir = Path(dirpath)
-        dirs[:] = sorted(d for d in dirs if d not in exclude_dirs and not is_symlink_or_junction(cur_dir / d))
+        dirs[:] = sorted(d for d in dirs if d not in exclude_dirs and not (exclude_tests and d.lower() in ("tests", "test")) and not is_symlink_or_junction(cur_dir / d))
         for fname in sorted(files):
-            if fname.endswith(".py") and not is_symlink_or_junction(cur_dir / fname):
+            low = fname.lower()
+            if fname.endswith(".py") and not (exclude_tests and (low.startswith("test_") or low.endswith("_test.py"))) and not is_symlink_or_junction(cur_dir / fname):
                 rel_files.append((cur_dir / fname).relative_to(resolved).as_posix())
     rel_files.sort()
     return resolved, rel_files
@@ -199,10 +200,10 @@ def _resolve_import_targets(
     return targets
 
 
-def build_python_graph(repo_root: Path, *, exclude_dirs: Iterable[str] | None = None) -> dict:
+def build_python_graph(repo_root: Path, *, exclude_dirs: Iterable[str] | None = None, exclude_tests: bool = False) -> dict:
     """Construit le graphe AST lecture seule d'un dépôt Python (imports, defs, refs, calls)."""
     excluded = DEFAULT_EXCLUDE_DIRS if exclude_dirs is None else frozenset(exclude_dirs)
-    resolved_root, rel_files = _iter_python_files(repo_root, excluded)
+    resolved_root, rel_files = _iter_python_files(repo_root, excluded, exclude_tests=exclude_tests)
     exact_map, subroot_map = _build_module_index(resolved_root, rel_files)
 
     edges: dict[str, set[str]] = {rel: set() for rel in rel_files}
@@ -214,8 +215,10 @@ def build_python_graph(repo_root: Path, *, exclude_dirs: Iterable[str] | None = 
 
     for rel in rel_files:
         try:
-            src_text = (resolved_root / rel).read_text(encoding="utf-8")
-            tree = ast.parse(src_text, filename=rel)
+            raw_bytes = (resolved_root / rel).read_bytes()
+            if raw_bytes.startswith(b"\xef\xbb\xbf"):
+                raw_bytes = raw_bytes[3:]
+            tree = ast.parse(raw_bytes, filename=rel)
         except (SyntaxError, ValueError, OSError, UnicodeDecodeError) as exc:
             parse_errors.append({"file": rel, "error": str(exc), "lineno": getattr(exc, "lineno", None)})
             continue
@@ -362,17 +365,18 @@ def compute_blast_radius(
     calls: dict[str, list[str]] = graph.get("calls") or {}
 
     target_symbols = _extract_symbols_from_anchors(anchors, target_set)
-    all_symbols = {sym for sym_set in target_symbols.values() for sym in sym_set}
 
     details: dict[str, dict[str, list[str]]] = {}
     for caller in files:
         if caller in target_set:
             continue
         imported_targets = sorted(tf for tf in edges.get(caller, []) if tf in target_set)
+        if not imported_targets:
+            continue
+        imported_syms = {sym for tf in imported_targets for sym in target_symbols.get(tf, ())}
         caller_refs = set(refs.get(caller, [])) | set(calls.get(caller, []))
-        matched_syms = sorted(all_symbols & caller_refs) if all_symbols else []
-        if imported_targets or matched_syms:
-            details[caller] = {"imports": imported_targets, "symbols": matched_syms}
+        matched_syms = sorted(imported_syms & caller_refs) if imported_syms else []
+        details[caller] = {"imports": imported_targets, "symbols": matched_syms}
 
     return {
         "target_files": sorted(target_set),

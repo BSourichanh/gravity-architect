@@ -6,10 +6,12 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent / "plugin"
 sys.path.insert(0, str(PLUGIN_ROOT))
@@ -690,8 +692,16 @@ class TestWavesValidation(unittest.TestCase):
                 encoding="utf-8",
             )
             (repo / "src" / "caller_sym.py").write_text(
-                "def trigger(svc) -> int:\n"
+                "from src.core import Service\n\n"
+                "def trigger(svc: Service) -> int:\n"
                 "    return svc.execute()\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "unrelated_exec.py").write_text(
+                "def execute() -> int:\n"
+                "    return 2\n\n"
+                "def main() -> int:\n"
+                "    return execute()\n",
                 encoding="utf-8",
             )
 
@@ -729,6 +739,7 @@ class TestWavesValidation(unittest.TestCase):
             self.assertIn("src/core.py", warn_msg)
             self.assertIn("src/caller_imp.py", warn_msg)
             self.assertIn("src/caller_sym.py", warn_msg)
+            self.assertNotIn("src/unrelated_exec.py", warn_msg)
 
             res_strict = waves.validate_waves(tasks, projects_cfg=cfg, workspace_root=ws, strict_blast_radius=True)
             self.assertFalse(res_strict["ok"])
@@ -776,6 +787,48 @@ class TestWavesValidation(unittest.TestCase):
             )
             self.assertTrue(res_scoped["ok"], res_scoped["errors"])
             self.assertEqual(res_scoped["warnings"], [])
+
+    def test_symlink_checks_run_before_resolve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_repo = root / "real_repo"
+            real_repo.mkdir()
+            sym_repo = root / "sym_repo"
+            ws = root / "atelier"
+            (ws / "specs").mkdir(parents=True)
+            (ws / "tasks").mkdir(parents=True)
+            (ws / "ECOSYSTEM.md").write_text("# Eco\n", encoding="utf-8")
+            (ws / "specs" / "2026-12-01-s.md").write_text("# S\n- **Spec ID :** `SPEC-1`\n- **Statut :** `validated`\n", encoding="utf-8")
+            (ws / "tasks" / "2026-12-01-w1-sym.md").write_text(
+                "# T\n- **Task ID :** `TASK-1`\n- **Spec ID :** `SPEC-1`\n- **Spec source :** `specs/2026-12-01-s.md`\n"
+                "- **Acceptance Criteria Covered :** `AC-1`\n- **Date / Statut :** `2026-12-01` — `ready`\n"
+                "- **Vague :** `1`\n- **Dépôt cible :** `sym`\n\n## Fichiers cibles\n- `a.py`\n",
+                encoding="utf-8",
+            )
+            real_cfg = root / "real_projects.json"
+            real_cfg.write_text(json.dumps({"schema_version": 6, "projects": [{"id": "sym", "path": "../sym_repo"}]}), encoding="utf-8")
+
+            try:
+                sym_repo.symlink_to(real_repo, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                return
+
+            specs = waves._extract_project_specs({"projects": [{"id": "sym", "path": "../sym_repo"}]}, base_dir=ws)
+            self.assertIsNone(specs["sym"]["repo_root"])
+
+            (ws / "projects.json").write_text(json.dumps({"schema_version": 6, "projects": [{"id": "sym", "path": "../sym_repo"}]}), encoding="utf-8")
+            tasks = io_utils.scan_md_dir(ws / "tasks", ws)
+            cfg = io_utils.load_config(ws / "projects.json")
+            with self.assertRaises(ValueError):
+                waves.export_wave(tasks, 1, workspace_root=ws, projects_cfg=cfg)
+
+            sym_ws = root / "sym_atelier"
+            sym_ws.symlink_to(ws, target_is_directory=True)
+            err_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"GRAVITY_ARCHITECT_WORKSPACE": str(sym_ws)}, clear=False), contextlib.redirect_stderr(err_buf):
+                rc = waves.main(["--check-waves"])
+            self.assertEqual(rc, 1)
+            self.assertIn("symlink", err_buf.getvalue().lower())
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from _shared.atomic_io import write_json_atomic  # noqa: E402
 from _shared.file_lock import exclusive_file_lock  # noqa: E402
+from _shared.metrics_captures import is_cid_sealed_ro, read_active_captures_ro, resolve_metrics_home_ro  # noqa: E402
 from _shared.path_safety import is_symlink_or_junction, safe_home_dir  # noqa: E402
 from core.delta import (append_budget_alerts as _append_budget_alerts, build_acked_project_entry as _build_acked_project_entry, build_acked_surface_entry as _build_acked_surface_entry, collect_atelier_hygiene_alerts, collect_project_hygiene_alerts as _collect_project_hygiene_alerts, compute_delta, compute_delta_with_state, compute_unified_diff as _compute_unified_diff, editorial_state_from_snapshot as _editorial_state_from_snapshot, evaluate_hot_budgets, load_editorial_state as _load_editorial_state, stabilize_unchanged_timestamps as _stabilize_unchanged_timestamps)  # noqa: E402
 from core.discovery import (REQUIRED_OFFICIAL_PLUGIN_FIELDS, check_agents_doc as _check_agents_doc, derive_validator_script, detect_plugin_manifest, detect_version_source, evaluate_antigravity_plugin_compliance as _evaluate_antigravity_plugin_compliance, evaluate_project_compliance, resolve_project_preset)  # noqa: E402
@@ -165,28 +166,18 @@ def run_sync(
 
 
 def _resolve_metrics_cid(store_dir: Path, workspace_name: str) -> str:
-    cap_path, ws_key = store_dir / "active_captures.json", workspace_name.strip().casefold()
-    raw_caps = _read_json_safe(cap_path) if not is_symlink_or_junction(cap_path) and cap_path.is_file() else None
-    caps = raw_caps.get("captures") if isinstance(raw_caps, dict) and isinstance(raw_caps.get("captures"), dict) else {}
+    ws_key, caps = workspace_name.strip().casefold(), read_active_captures_ro(metrics_home=store_dir)
     if env_cid := str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip():
         if isinstance(entry := caps.get(env_cid), dict):
-            return env_cid if (proj := str(entry.get("project") or "").strip().casefold()) in ("", ws_key) else ""
+            return env_cid if str(entry.get("project") or "").strip().casefold() in ("", ws_key) else ""
         return env_cid if _is_cid_sealed(store_dir, env_cid) else ""
-    valid = [(k.strip(), v) for k, v in caps.items() if isinstance(k, str) and k.strip() and isinstance(v, dict)]
+    valid = list(caps.items())
     pool = [(k, v) for k, v in valid if ws_key and str(v.get("project") or "").strip().casefold() == ws_key] or (valid if len(valid) == 1 and not str(valid[0][1].get("project") or "").strip() else [])
     return max(pool, key=lambda kv: (str(kv[1].get("updated_at") or kv[1].get("started_at") or ""), kv[0]))[0] if pool else ""
 
 
 def _is_cid_sealed(store_dir: Path, cid: str) -> bool:
-    for hist_path in (store_dir / "data" / "history.jsonl", store_dir / "history.jsonl"):
-        if (hist_path.parent != store_dir and is_symlink_or_junction(hist_path.parent)) or is_symlink_or_junction(hist_path) or not hist_path.is_file():
-            continue
-        with contextlib.suppress(OSError):
-            for line in hist_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-                with contextlib.suppress(ValueError):
-                    if line.strip() and isinstance(obj := json.loads(line), dict) and obj.get("conversation_id") == cid and str(obj.get("status") or "archived").strip().lower() == "archived":
-                        return True
-    return False
+    return is_cid_sealed_ro(cid, metrics_home=store_dir)
 
 
 def _maybe_close_gravity_metrics(concept_root: Path, projects_data: list[dict], *, gemini_home: Path | None = None) -> bool:
@@ -202,11 +193,12 @@ def _maybe_close_gravity_metrics(concept_root: Path, projects_data: list[dict], 
     g_home = gemini_home if gemini_home is not None else (safe_home_dir() / ".gemini")
     cli_path = g_home / "config" / "plugins" / "gravity-metrics" / "scripts" / "cli.py"
     if is_symlink_or_junction(cli_path) or not cli_path.is_file(): return False
-    store_dir = Path(env_mh).expanduser() if env_mh else (Path(env_gh).expanduser() / "metrics" if env_gh else (g_home / "gravity" / "metrics"))
-    if not (cid := _resolve_metrics_cid(store_dir, concept_root.name)): return False
+    store_dir = resolve_metrics_home_ro(gemini_home=gemini_home) if (gemini_home is not None or env_mh or env_gh) else resolve_metrics_home_ro(gemini_home=g_home)
+    if store_dir is None or not (cid := _resolve_metrics_cid(store_dir, concept_root.name)): return False
     cmd = [sys.executable, "-B", str(cli_path), "archive", cid, "--workspace", str(concept_root)] + (["--update-sealed"] if _is_cid_sealed(store_dir, cid) else [])
+    sub_env = {k: v for k, v in os.environ.items() if gemini_home is None or k not in ("GRAVITY_METRICS_HOME", "GRAVITY_HOME")}
     with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
-        return subprocess.run(cmd, shell=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False).returncode == 0
+        return subprocess.run(cmd, shell=False, env=sub_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False).returncode == 0
     return False
 
 

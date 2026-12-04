@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -57,7 +58,7 @@ def _resolve_self_atelier_spec(
         self_ids.append(aid)
     if base_dir is not None and base_dir.name and base_dir.name not in self_ids:
         self_ids.append(base_dir.name)
-    resolved_dir = base_dir.resolve() if base_dir is not None else None
+    resolved_dir = base_dir.resolve() if (base_dir is not None and not is_symlink_or_junction(base_dir)) else None
     return {
         sid: {"id": sid, "path": ".", "repo_root": resolved_dir, "default_dev_branch": dev_default}
         for sid in self_ids
@@ -79,7 +80,9 @@ def _extract_project_specs(
                 repo_root: Path | None = None
                 if raw_path:
                     p = Path(raw_path).expanduser()
-                    repo_root = p.resolve() if p.is_absolute() else ((base_dir / p).resolve() if base_dir is not None else p.resolve())
+                    raw_repo = p if p.is_absolute() else ((base_dir / p) if base_dir is not None else p)
+                    if not is_symlink_or_junction(raw_repo):
+                        repo_root = raw_repo.resolve()
                 dev_branch = str(item.get("default_dev_branch") or "dev").strip() or "dev"
                 specs[pid] = {"id": pid, "path": raw_path, "repo_root": repo_root, "default_dev_branch": dev_branch}
         elif isinstance(item, str) and item.strip():
@@ -94,7 +97,9 @@ def _extract_project_specs(
 def _extract_known_project_ids(
     projects_cfg: dict | list | set | tuple | None, *, workspace_root: Path | None = None
 ) -> set[str] | None:
-    base_dir = workspace_root.expanduser().resolve() if workspace_root is not None else None
+    raw_ws = workspace_root.expanduser() if workspace_root is not None else None
+    _reject_symlink_arg(raw_ws, "workspace_root")
+    base_dir = raw_ws.resolve() if raw_ws is not None else None
     specs = _extract_project_specs(projects_cfg, base_dir=base_dir)
     return set(specs.keys()) if specs is not None else None
 
@@ -132,8 +137,12 @@ def _load_spec_index(
     spec_map: dict[str, dict] | None,
     require_spec: bool | None,
 ) -> tuple[bool, Path | None, Path | None, Path | None, dict[str, dict], dict[str, dict]]:
-    ws_resolved = workspace_root.expanduser().resolve() if workspace_root is not None else None
-    resolved_specs_dir = specs_dir.expanduser().resolve() if specs_dir is not None else ((ws_resolved / "specs") if ws_resolved is not None else None)
+    raw_ws = workspace_root.expanduser() if workspace_root is not None else None
+    _reject_symlink_arg(raw_ws, "workspace_root")
+    ws_resolved = raw_ws.resolve() if raw_ws is not None else None
+    raw_specs = specs_dir.expanduser() if specs_dir is not None else ((ws_resolved / "specs") if ws_resolved is not None else None)
+    _reject_symlink_arg(raw_specs, "specs_dir")
+    resolved_specs_dir = raw_specs.resolve() if raw_specs is not None else None
     active = require_spec if require_spec is not None else (spec_map is not None or specs_dir is not None or (resolved_specs_dir is not None and resolved_specs_dir.is_dir()))
     active_by_key: dict[str, dict] = {}
     archived_by_key: dict[str, dict] = {}
@@ -450,6 +459,7 @@ def export_wave(
     if not isinstance(wave, int) or isinstance(wave, bool) or wave < 1:
         raise ValueError(f"Numéro de vague invalide ({wave!r}, entier >= 1 requis).")
 
+    _reject_symlink_arg(workspace_root, "workspace_root")
     ws_resolved = workspace_root.expanduser().resolve()
     project_specs = _extract_project_specs(projects_cfg, base_dir=ws_resolved)
     if project_specs is None:
@@ -568,6 +578,16 @@ def main(argv: list[str] | None = None) -> int:
             cfg_path = raw_cfg.resolve()
             projects_cfg = load_config(cfg_path) if cfg_path.is_file() else None
         else:
+            if args.config is None and args.workspace is None:
+                if env_ws := os.environ.get("GRAVITY_ARCHITECT_WORKSPACE", "").strip():
+                    _reject_symlink_arg(Path(env_ws), "GRAVITY_ARCHITECT_WORKSPACE")
+                raw_cwd = Path.cwd()
+                if is_symlink_or_junction(raw_cwd) or is_symlink_or_junction(raw_cwd / "projects.json"):
+                    raise ValueError("Chemin cwd ou projects.json symlink/junction interdit.")
+                if not (raw_cwd / "projects.json").is_file():
+                    for entry in sorted(raw_cwd.iterdir(), key=lambda p: p.name.lower()):
+                        if (entry / "projects.json").is_file() and (entry / "ECOSYSTEM.md").is_file():
+                            _reject_symlink_arg(entry, "atelier")
             concept_root, cfg_path = resolve_workspace_root(config_arg=args.config, workspace_arg=args.workspace)
             raw_tasks = concept_root / "tasks"
             if is_symlink_or_junction(raw_tasks) or is_symlink_or_junction(cfg_path):

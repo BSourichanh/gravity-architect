@@ -274,6 +274,61 @@ class TestPreInvocationArchitectContinuousAndHygiene(unittest.TestCase):
             self.assertNotIn("Mode Continu", msg_sym)
             self.assertNotIn("/compact", msg_sym)
 
+    def test_bare_command_uses_hook_cwd_and_symlink_repo_rejected_before_resolve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws, fake_home, arch_home = self._init_atelier(root)
+            outside_cwd = root / "unrelated_cwd"
+            outside_cwd.mkdir()
+
+            # 1. Bare /gravity-architect with payload["cwd"] = ws while process CWD is outside_cwd
+            p_bare = _run_hook(
+                {"lastUserInput": "/gravity-architect", "cwd": str(ws)},
+                cwd=outside_cwd, fake_home=fake_home, arch_home=arch_home,
+            )
+            self.assertEqual(p_bare.returncode, 0, p_bare.stderr)
+            out_bare = json.loads(p_bare.stdout.strip())
+            self.assertEqual(out_bare.get("terminationBehavior"), "terminate")
+            user_md = out_bare["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            self.assertIn("Continuum Atelier", user_md)
+
+            # 2. BOM active_captures.json read via _shared.metrics_captures
+            metrics_dir = fake_home / ".gemini" / "gravity" / "metrics"
+            metrics_dir.mkdir(parents=True, exist_ok=True)
+            (metrics_dir / "active_captures.json").write_bytes(
+                b"\xef\xbb\xbf"
+                + json.dumps({"schema_version": 1, "captures": {"cid-bom": {"session_mode": "continuous"}}}).encode("utf-8")
+            )
+            p_bom = _run_hook(
+                {"lastUserInput": '/gravity-architect "continuer"', "conversationId": "cid-bom", "cwd": str(ws)},
+                cwd=outside_cwd, fake_home=fake_home, arch_home=arch_home,
+            )
+            self.assertEqual(p_bom.returncode, 0, p_bom.stderr)
+            self.assertIn("[Gravity Architect - Mode Continu]", _extract_msg(p_bom))
+
+            # 3. Symlinked dirty repo in projects.json is ignored before .resolve()
+            real_dirty = root / "real_dirty"
+            (real_dirty / ".git").mkdir(parents=True)
+            subprocess.run(["git", "-C", str(real_dirty), "init", "-b", "dev"], capture_output=True, check=True)
+            (real_dirty / "dirty.py").write_text("x = 1\n", encoding="utf-8")
+            sym_repo = root / "sym_dirty"
+            try:
+                sym_repo.symlink_to(real_dirty, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                return
+            cfg = json.loads((ws / "projects.json").read_text(encoding="utf-8"))
+            cfg["projects"].append({"id": "sym-dirty", "name": "SymDirty", "path": "../sym_dirty"})
+            (ws / "projects.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+            p_sym_repo = _run_hook(
+                {"lastUserInput": '/gravity-architect "status check"', "cwd": str(ws)},
+                cwd=outside_cwd, fake_home=fake_home, arch_home=arch_home,
+            )
+            self.assertEqual(p_sym_repo.returncode, 0, p_sym_repo.stderr)
+            msg_repo = _extract_msg(p_sym_repo)
+            self.assertIn("dirty_repos(0): none", msg_repo)
+            self.assertNotIn("sym-dirty", msg_repo)
+
 
 if __name__ == "__main__":
     unittest.main()

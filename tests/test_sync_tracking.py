@@ -1822,7 +1822,8 @@ class TestSyncTracking(unittest.TestCase):
             cli.parent.mkdir(parents=True, exist_ok=True)
             log_path = root / "called.json"
             cli.write_text(
-                f"import json, sys\nfrom pathlib import Path\nPath({str(log_path)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+                f"import json, os, sys\nfrom pathlib import Path\n"
+                f"Path({str(log_path)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'has_mh': 'GRAVITY_METRICS_HOME' in os.environ, 'has_gh': 'GRAVITY_HOME' in os.environ}}), encoding='utf-8')\n",
                 encoding="utf-8", newline="\n",
             )
             store = g_home / "gravity" / "metrics"
@@ -1849,11 +1850,30 @@ class TestSyncTracking(unittest.TestCase):
                 self.assertFalse(sync_tracking._maybe_close_gravity_metrics(ws, [{"wip": {"is_dirty": False}}], gemini_home=g_home))
                 self.assertFalse(log_path.exists())
 
-            # 4. Env CID matching workspace (case-insensitive) is accepted and archived
-            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "cid-ours"}, clear=False):
+            # 4. Env CID matching workspace (case-insensitive) is accepted, archived, and child env strips overrides
+            with mock.patch.dict(os.environ, {"GRAVITY_METRICS_HOME": str(leaked_store), "GRAVITY_HOME": str(leaked_store), "ANTIGRAVITY_CONVERSATION_ID": "cid-ours"}, clear=False):
                 self.assertEqual(sync_tracking._resolve_metrics_cid(store, ws.name.upper()), "cid-ours")
                 self.assertTrue(sync_tracking._maybe_close_gravity_metrics(ws, [{"wip": {"is_dirty": False}}], gemini_home=g_home))
-                self.assertEqual(json.loads(log_path.read_text(encoding="utf-8"))[:2], ["archive", "cid-ours"])
+                called = json.loads(log_path.read_text(encoding="utf-8"))
+                self.assertEqual(called["argv"][:2], ["archive", "cid-ours"])
+                self.assertFalse(called["has_mh"])
+                self.assertFalse(called["has_gh"])
+
+            # 5. _shared.metrics_captures handles UTF-8 BOM and rejects symlinked active_captures.json / history.jsonl
+            (store / "active_captures.json").write_bytes(
+                b"\xef\xbb\xbf" + json.dumps({"schema_version": 1, "captures": {"cid-bom": {"start_step": 1, "project": ws.name}}}).encode("utf-8")
+            )
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "cid-bom"}, clear=False):
+                self.assertEqual(sync_tracking._resolve_metrics_cid(store, ws.name), "cid-bom")
+            try:
+                sym_store = root / "sym-metrics"
+                sym_store.mkdir()
+                (sym_store / "active_captures.json").symlink_to(store / "active_captures.json")
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "cid-bom"}, clear=False):
+                    self.assertEqual(sync_tracking._resolve_metrics_cid(sym_store, ws.name), "")
 
 
 if __name__ == "__main__":

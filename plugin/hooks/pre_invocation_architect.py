@@ -14,57 +14,24 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from _shared import hook_runtime, token_efficiency  # noqa: E402
+from _shared import hook_runtime, metrics_captures, token_efficiency  # noqa: E402
 from _shared.path_safety import is_symlink_or_junction, safe_home_dir  # noqa: E402
 
 _PREFIXES = ("/gravity-architect", "/gravity-architect:gravity-architect")
 EXCLUDED_SUBCOMMANDS = frozenset({"init", "add", "sync", "status", "spec", "task", "archive", "audit"})
-_MAX_CAPTURES_BYTES = 2 * 1024 * 1024
 _MAX_TRANSCRIPT_TAIL_BYTES = 64 * 1024
-
-
-def _resolve_metrics_store_dir() -> Optional[Path]:
-    """Resolve $GRAVITY_METRICS_HOME or $GRAVITY_HOME/metrics (~/.gemini/gravity/metrics fallback), rejecting symlinks."""
-    env_mh = os.environ.get("GRAVITY_METRICS_HOME", "").strip()
-    if env_mh:
-        store = Path(env_mh).expanduser()
-        return None if is_symlink_or_junction(store) else store
-    env_gh = os.environ.get("GRAVITY_HOME", "").strip()
-    if env_gh:
-        base = Path(env_gh).expanduser()
-    else:
-        try:
-            base = safe_home_dir() / ".gemini" / "gravity"
-        except RuntimeError:
-            return None
-    store = base / "metrics"
-    if is_symlink_or_junction(base) or is_symlink_or_junction(store):
-        return None
-    return store
 
 
 def _read_capture_session_mode(cid: Optional[str]) -> str:
     """Return 'continuous' when active_captures.json marks cid as continuous, else 'cycle'."""
-    if not cid:
+    cid_clean = cid.strip() if isinstance(cid, str) else ""
+    if not cid_clean:
         return "cycle"
-    store_dir = _resolve_metrics_store_dir()
+    store_dir = metrics_captures.resolve_metrics_home_ro()
     if store_dir is None:
         return "cycle"
-    cap_path = store_dir / "active_captures.json"
-    try:
-        if is_symlink_or_junction(cap_path) or not cap_path.is_file():
-            return "cycle"
-        if cap_path.stat().st_size > _MAX_CAPTURES_BYTES:
-            return "cycle"
-        raw = json.loads(cap_path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
-        return "cycle"
-    if not isinstance(raw, dict):
-        return "cycle"
-    captures = raw.get("captures")
-    if not isinstance(captures, dict):
-        return "cycle"
-    entry = captures.get(cid)
+    captures = metrics_captures.read_active_captures_ro(metrics_home=store_dir)
+    entry = captures.get(cid_clean)
     if isinstance(entry, dict) and str(entry.get("session_mode") or "").strip().lower() == "continuous":
         return "continuous"
     return "cycle"
@@ -137,7 +104,9 @@ def _read_transcript_pressure(payload: dict[str, Any], cid: Optional[str]) -> tu
     return int(acc.get("last_context_tokens") or 0), int(acc.get("auto_compact_count") or 0)
 
 
-def _collect_instruction_state(payload: dict[str, Any]) -> dict[str, Any]:
+def _collect_instruction_state(
+    payload: dict[str, Any], *, hook_cwd: Optional[Path] = None
+) -> dict[str, Any]:
     """Collect active_specs, active_tasks, dirty_repos, session_mode, and context pressure in strict RO."""
     from core.git_collector import is_runtime_ignored_path, parse_porcelain_lines
     from core.io_utils import read_json_safe, resolve_workspace_root, scan_md_dir
@@ -146,11 +115,15 @@ def _collect_instruction_state(payload: dict[str, Any]) -> dict[str, Any]:
     session_mode = _read_capture_session_mode(cid)
     last_context_tokens, auto_compact_count = _read_transcript_pressure(payload, cid)
 
-    hook_cwd = hook_runtime.resolve_workspace_root(
-        payload, fallback_cwd=True, env_var="GRAVITY_ARCHITECT_WORKSPACE"
+    resolved_hook_cwd = (
+        hook_cwd
+        if hook_cwd is not None
+        else hook_runtime.resolve_workspace_root(
+            payload, fallback_cwd=True, env_var="GRAVITY_ARCHITECT_WORKSPACE"
+        )
     )
     try:
-        ws_root, cfg_path = resolve_workspace_root(cwd=hook_cwd)
+        ws_root, cfg_path = resolve_workspace_root(cwd=resolved_hook_cwd)
     except (FileNotFoundError, ValueError, OSError):
         return {
             "initialized": False,
@@ -186,7 +159,10 @@ def _collect_instruction_state(payload: dict[str, Any]) -> dict[str, Any]:
         if not pid or not raw_p:
             continue
         p_obj = Path(raw_p).expanduser()
-        repo_dir = p_obj.resolve() if p_obj.is_absolute() else (ws_root / p_obj).resolve()
+        raw_repo = p_obj if p_obj.is_absolute() else (ws_root / p_obj)
+        if is_symlink_or_junction(raw_repo):
+            continue
+        repo_dir = raw_repo.resolve()
         if is_symlink_or_junction(repo_dir) or not (repo_dir / ".git").exists():
             continue
         try:
@@ -271,6 +247,9 @@ def main() -> int:
         hook_runtime.emit_passthrough()
         return 0
 
+    hook_cwd = hook_runtime.resolve_workspace_root(
+        payload, fallback_cwd=True, env_var="GRAVITY_ARCHITECT_WORKSPACE"
+    )
     cmd = hook_runtime.normalize_command(
         hook_runtime.first_str_arg(payload, "lastUserInput", "userInput", "prompt")
     )
@@ -278,7 +257,7 @@ def main() -> int:
         try:
             from scripts import atelier_status  # noqa: E402
 
-            status_payload = atelier_status.collect_atelier_status()
+            status_payload = atelier_status.collect_atelier_status(cwd=hook_cwd)
             md = atelier_status.format_status_markdown(status_payload)
             hook_runtime.emit_user_markdown(
                 md,
@@ -300,7 +279,7 @@ def main() -> int:
         return 0
 
     try:
-        state = _collect_instruction_state(payload)
+        state = _collect_instruction_state(payload, hook_cwd=hook_cwd)
         reminder = _build_instruction_reminder(state)
         hook_runtime.emit_json(
             {

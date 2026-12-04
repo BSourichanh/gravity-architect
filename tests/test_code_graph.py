@@ -149,25 +149,60 @@ class TestCodeGraphAndAuditCLI(unittest.TestCase):
                 "    def dispatch(self) -> None:\n"
                 "        pass\n\n"
                 "def helper() -> None:\n"
-                "    pass\n",
+                "    pass\n\n"
+                "def main() -> int:\n"
+                "    return 0\n",
                 encoding="utf-8",
             )
+            (repo / "other.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
             (repo / "imp_caller.py").write_text("import mod\n", encoding="utf-8")
-            (repo / "sym_caller.py").write_text("def run(w):\n    return w.dispatch()\n", encoding="utf-8")
-            (repo / "fn_caller.py").write_text("def run():\n    return helper()\n", encoding="utf-8")
+            (repo / "sym_caller.py").write_text("import mod\ndef call(w: mod.Worker):\n    return w.dispatch()\n", encoding="utf-8")
+            (repo / "fn_caller.py").write_text("from mod import helper\ndef call():\n    return helper()\n", encoding="utf-8")
+            (repo / "false_main.py").write_text("def main() -> int:\n    return 1\n\nif __name__ == '__main__':\n    main()\n", encoding="utf-8")
+            (repo / "unimported_helper.py").write_text("def helper() -> None:\n    pass\n\ndef invoke():\n    return helper()\n", encoding="utf-8")
+            (repo / "only_mod_calls_run.py").write_text("import mod\ndef run():\n    return 2\nrun()\n", encoding="utf-8")
             (repo / "unrelated.py").write_text("def other():\n    return 1\n", encoding="utf-8")
 
             graph = code_graph.build_python_graph(repo)
             blast = code_graph.compute_blast_radius(
                 graph,
-                ["mod.py"],
-                anchors={"mod.py": ["mod.py::Worker.dispatch (~L2)", "mod.py::helper (~L5)"]},
+                ["mod.py", "other.py"],
+                anchors={
+                    "mod.py": ["mod.py::Worker.dispatch (~L2)", "mod.py::helper (~L5)", "mod.py::main (~L8)"],
+                    "other.py": ["other.py::run (~L1)"],
+                },
             )
-            self.assertEqual(blast["impacted_files"], ["fn_caller.py", "imp_caller.py", "sym_caller.py"])
+            self.assertEqual(
+                blast["impacted_files"],
+                ["fn_caller.py", "imp_caller.py", "only_mod_calls_run.py", "sym_caller.py"],
+            )
             self.assertEqual(blast["details"]["imp_caller.py"]["imports"], ["mod.py"])
             self.assertIn("dispatch", blast["details"]["sym_caller.py"]["symbols"])
             self.assertIn("helper", blast["details"]["fn_caller.py"]["symbols"])
+            self.assertEqual(blast["details"]["only_mod_calls_run.py"]["symbols"], [])
+            self.assertNotIn("false_main.py", blast["impacted_files"])
+            self.assertNotIn("unimported_helper.py", blast["impacted_files"])
             self.assertNotIn("unrelated.py", blast["impacted_files"])
+
+    def test_utf8_bom_parsing_and_exclude_tests_option(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "pkg").mkdir(parents=True)
+            (repo / "tests").mkdir()
+            (repo / "pkg" / "bom_mod.py").write_bytes(b"\xef\xbb\xbfdef main() -> int:\n    return 7\n")
+            (repo / "tests" / "test_bom.py").write_text("from pkg import bom_mod\n", encoding="utf-8")
+            (repo / "pkg" / "sample_test.py").write_text("import pkg.bom_mod\n", encoding="utf-8")
+
+            g_all = code_graph.build_python_graph(repo)
+            self.assertEqual(g_all["parse_errors"], [])
+            self.assertIn("pkg/bom_mod.py", g_all["files"])
+            self.assertIn("main", g_all["defs"]["pkg/bom_mod.py"])
+            self.assertIn("tests/test_bom.py", g_all["files"])
+            self.assertIn("pkg/sample_test.py", g_all["files"])
+
+            g_no_tests = code_graph.build_python_graph(repo, exclude_tests=True)
+            self.assertEqual(g_no_tests["files"], ["pkg/bom_mod.py"])
+            self.assertEqual(g_no_tests["parse_errors"], [])
 
     def test_cli_code_graph_audit_json_md_and_symlink_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

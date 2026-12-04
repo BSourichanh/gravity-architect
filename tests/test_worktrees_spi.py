@@ -158,6 +158,57 @@ class TestWorktreesSpi(unittest.TestCase):
         self.assertEqual(len(bounded["projects"]), 1)
         self.assertLess(len(bounded["projects"][0]["worktrees"]), 20)
 
+    def test_since_signature_invalidated_on_worktree_create_dirty_and_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            _init_git_repo(repo)
+            ws = tmp_path / "atelier"
+            ws.mkdir()
+            (ws / "ECOSYSTEM.md").write_text("# Eco\n", encoding="utf-8", newline="\n")
+            (ws / "projects.json").write_text(json.dumps({
+                "schema_version": 5,
+                "workspace_name": "Worktree Sig Atelier",
+                "projects": [{"id": "repo", "name": "Repo", "path": "../repo"}],
+            }), encoding="utf-8", newline="\n")
+            g_home = tmp_path / "g_home"
+
+            p0 = dp.get_architect_view(ws=str(ws), gravity_home=g_home)
+            sig0 = p0["signature"]
+            self.assertEqual(p0["projects"][0]["worktrees"], [])
+            hit0 = dp.get_architect_view(since_signature=sig0, ws=str(ws), gravity_home=g_home)
+            self.assertTrue(hit0["unchanged"])
+
+            wt_dir = tmp_path / "wt-sig"
+            _git(repo, "worktree", "add", "-b", "feat/sig", str(wt_dir))
+            try:
+                p1 = dp.get_architect_view(since_signature=sig0, ws=str(ws), gravity_home=g_home)
+                self.assertTrue(p1["changed"])
+                sig1 = p1["signature"]
+                self.assertNotEqual(sig1, sig0)
+                self.assertEqual(len(p1["projects"][0]["worktrees"]), 1)
+                self.assertIs(p1["projects"][0]["worktrees"][0]["dirty"], False)
+
+                (wt_dir / "new_file.txt").write_text("dirty\n", encoding="utf-8", newline="\n")
+                p2 = dp.get_architect_view(since_signature=sig1, ws=str(ws), gravity_home=g_home)
+                self.assertTrue(p2["changed"])
+                sig2 = p2["signature"]
+                self.assertNotEqual(sig2, sig1)
+                self.assertIs(p2["projects"][0]["worktrees"][0]["dirty"], True)
+
+                _git(wt_dir, "add", "new_file.txt")
+                p3 = dp.get_architect_view(since_signature=sig2, ws=str(ws), gravity_home=g_home)
+                self.assertTrue(p3["changed"])
+                sig3 = p3["signature"]
+                self.assertNotEqual(sig3, sig2)
+            finally:
+                _git(repo, "worktree", "remove", "--force", str(wt_dir))
+
+            p4 = dp.get_architect_view(since_signature=sig3, ws=str(ws), gravity_home=g_home)
+            self.assertTrue(p4["changed"])
+            self.assertNotEqual(p4["signature"], sig3)
+            self.assertEqual(p4["projects"][0]["worktrees"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

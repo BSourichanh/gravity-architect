@@ -45,17 +45,13 @@ def _truncate_preview(text: str, max_chars: int = 160) -> str:
     return cleaned if len(cleaned) <= max_chars else (cleaned[:max_chars] if max_chars <= 3 else cleaned[: max_chars - 3].rstrip() + "...")
 
 def _stat_token(path: Optional[Path]) -> str:
-    if path is None:
-        return "missing"
-    if is_symlink_or_junction(path):
-        return "symlink"
+    if path is None: return "missing"
+    if is_symlink_or_junction(path): return "symlink"
     try:
         st = path.stat()
         return f"{st.st_mtime_ns}:{st.st_size}"
-    except FileNotFoundError:
-        return "missing"
-    except OSError:
-        return "error"
+    except FileNotFoundError: return "missing"
+    except OSError: return "error"
 
 def _file_uri_if_exists(path: Path) -> str:
     try:
@@ -78,16 +74,14 @@ def _read_json_ro(path: Path, warnings: list[str]) -> Any:
     if is_symlink_or_junction(path):
         warnings.append(f"Ignored symlink or junction JSON: {path.name}.")
         return None
-    try:
-        raw = path.read_bytes()
+    try: raw = path.read_bytes()
     except OSError as exc:
         warnings.append(f"Failed to read {path.name}: {exc}")
         return None
     if raw.startswith(b"\xef\xbb\xbf"):
         raw = raw[3:]
         warnings.append(f"UTF-8 BOM detected in {path.name}.")
-    try:
-        return json.loads(raw.decode("utf-8"))
+    try: return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         warnings.append(f"Invalid JSON in {path.name}: {exc}")
         return None
@@ -120,14 +114,11 @@ def _load_registered_ateliers_ro(reg_path: Path, warnings: list[str]) -> list[di
         if is_symlink_or_junction(reg_path.parent) or is_symlink_or_junction(reg_path):
             warnings.append(f"Ignored symlinked or junction ateliers registry: {reg_path}.")
             return []
-        if not reg_path.is_file():
-            return []
-    except OSError:
-        return []
+        if not reg_path.is_file(): return []
+    except OSError: return []
     data = _read_json_ro(reg_path, warnings)
     if not isinstance(data, dict):
-        if data is not None:
-            warnings.append("Invalid structure in ateliers.json: expected JSON object.")
+        if data is not None: warnings.append("Invalid structure in ateliers.json: expected JSON object.")
         return []
     if not isinstance(entries := data.get("ateliers"), list):
         warnings.append("Invalid 'ateliers' field in ateliers.json: expected list.")
@@ -409,6 +400,45 @@ def _target_mentions_project(target_str: str, pid: str, pname: str) -> bool:
     tokens = {tok.strip().casefold() for tok in re.split(r"[|,;/()]+", target_str) if tok.strip()} if target_str else set()
     return bool(tokens) and ((bool(pid) and pid.casefold() in tokens) or (bool(pname) and pname.casefold() in tokens))
 
+def _worktree_checkout_token(entry: Path) -> str:
+    gitdir_file = entry / "gitdir"
+    if is_symlink_or_junction(gitdir_file) or not gitdir_file.is_file(): return ""
+    try:
+        with gitdir_file.open("rb") as fh:
+            raw_gd = fh.read(4096).decode("utf-8", errors="replace").strip()
+        if not raw_gd: return ""
+        gd_path = Path(raw_gd)
+        return _stat_token((gd_path if gd_path.is_absolute() else (entry / gd_path)).parent)
+    except OSError: return "error"
+
+def _collect_worktrees_stat_tokens_ro(projects: list[dict[str, Any]], atelier_root: Optional[Path]) -> list[str]:
+    """Return bounded RO stat tokens for each project's `.git/worktrees` and worktree checkout/HEAD/index."""
+    tokens: list[str] = []
+    for proj in projects:
+        pid, raw_path = str(proj.get("id") or ""), str(proj.get("path") or "").strip()
+        if not raw_path: continue
+        cand = Path(raw_path).expanduser()
+        raw_repo = cand if cand.is_absolute() else ((atelier_root / cand) if atelier_root is not None else None)
+        if raw_repo is None or is_symlink_or_junction(raw_repo):
+            tokens.append(f"{pid}:{'symlink' if raw_repo is not None else 'missing'}")
+            continue
+        git_dir = raw_repo.resolve() / ".git"
+        if is_symlink_or_junction(git_dir) or not git_dir.is_dir():
+            tokens.append(f"{pid}:nogit")
+            continue
+        wt_root = git_dir / "worktrees"
+        tokens.append(f"{pid}:wt:{_stat_token(wt_root)}")
+        if is_symlink_or_junction(wt_root) or not wt_root.is_dir(): continue
+        try: entries = sorted(wt_root.iterdir(), key=lambda p: p.name)[:16]
+        except OSError:
+            tokens.append(f"{pid}:wt:err")
+            continue
+        for entry in entries:
+            tok = "skip" if (is_symlink_or_junction(entry) or not entry.is_dir()) else f"{_stat_token(entry)}:{_stat_token(entry / 'HEAD')}:{_stat_token(entry / 'index')}:{_worktree_checkout_token(entry)}"
+            tokens.append(f"{pid}:{entry.name}:{tok}")
+    return tokens
+
+
 def _resolve_project_worktrees_ro(raw_path: str, atelier_root: Optional[Path]) -> list[dict[str, Any]]:
     if not raw_path:
         return []
@@ -453,46 +483,27 @@ def _build_waves_summary(tasks: list[dict[str, Any]]) -> dict[str, Any]:
     return {"total_tasks": len(tasks), "waves_count": len([k for k in ordered if k is not None]), "waves": waves}
 
 
-def _build_cycle_phases(
-    specs: list[dict[str, Any]],
-    tasks: list[dict[str, Any]],
-    delta: dict[str, Any],
-    *,
-    archived_specs_count: int = 0,
-    archived_tasks_count: int = 0,
-) -> tuple[list[dict[str, Any]], str]:
+def _build_cycle_phases(specs: list[dict[str, Any]], tasks: list[dict[str, Any]], delta: dict[str, Any], *, archived_specs_count: int = 0, archived_tasks_count: int = 0) -> tuple[list[dict[str, Any]], str]:
     """Compute read-only 4-phase cycle status (`conception`, `planification`, `production`, `validation`) and `current_phase`."""
     spec_codes = {str(s.get("status_code") or "unknown") for s in specs}
     task_codes = [str(t.get("status_code") or "unknown") for t in tasks]
-    has_validated_spec = bool(spec_codes & {"validated", "ready", "done", "completed"})
-    has_draft_spec = bool(spec_codes & {"draft", "unknown"})
+    has_validated_spec, has_draft_spec = bool(spec_codes & {"validated", "ready", "done", "completed"}), bool(spec_codes & {"draft", "unknown"})
     has_active_tasks = bool(tasks)
-    has_done_only_tasks = has_active_tasks and all(c in ("done", "completed", "archived") for c in task_codes)
-    has_draft_only_tasks = has_active_tasks and all(c in ("draft", "unknown") for c in task_codes)
+    has_done_only = has_active_tasks and all(c in ("done", "completed", "archived") for c in task_codes)
+    has_draft_only = has_active_tasks and all(c in ("draft", "unknown") for c in task_codes)
     prod_count = sum(1 for c in task_codes if c in ("in_progress", "running", "done", "completed"))
     delta_clean = bool(delta.get("exists")) and str(delta.get("editorial_status") or "").strip().upper() == "NO_EDITORIAL_CHANGES" and not (delta.get("hygiene_alerts") or [])
     has_archived = archived_specs_count > 0 or archived_tasks_count > 0
-
     if not specs and not tasks:
-        if has_archived and delta.get("exists"):
-            st = ("done", "done", "done", "done" if delta_clean else "active")
-            cur = "validation"
-        else:
-            st = ("pending", "pending", "pending", "pending")
-            cur = "conception"
+        st, cur = (("done", "done", "done", "done" if delta_clean else "active"), "validation") if (has_archived and delta.get("exists")) else (("pending", "pending", "pending", "pending"), "conception")
     elif not has_active_tasks:
-        if has_validated_spec:
-            st, cur = ("done", "active", "pending", "pending"), "planification"
-        else:
-            st, cur = ("active" if has_draft_spec else "pending", "pending", "pending", "pending"), "conception"
-    elif has_draft_only_tasks:
+        st, cur = (("done", "active", "pending", "pending"), "planification") if has_validated_spec else (("active" if has_draft_spec else "pending", "pending", "pending", "pending"), "conception")
+    elif has_draft_only:
         st, cur = ("done", "active", "pending", "pending"), "planification"
-    elif has_done_only_tasks:
-        st = ("done", "done", "done", "done" if delta_clean else "active")
-        cur = "validation"
+    elif has_done_only:
+        st, cur = ("done", "done", "done", "done" if delta_clean else "active"), "validation"
     else:
         st, cur = ("done", "done", "active", "pending"), "production"
-
     counts = (len(specs), len(tasks), prod_count or len(tasks), archived_tasks_count)
     defs = (("conception", "Conception"), ("planification", "Planification"), ("production", "Production"), ("validation", "Validation"))
     return ([{"id": pid, "label": label, "status": status, "count": cnt} for (pid, label), status, cnt in zip(defs, st, counts)], cur)
@@ -507,8 +518,7 @@ def _enforce_payload_budget(payload: dict[str, Any], list_keys: Sequence[str], m
         if key == "projects" and isinstance(payload.get("projects"), list):
             while _size() >= max_bytes and any(isinstance(p, dict) and isinstance(p.get("worktrees"), list) and p["worktrees"] for p in payload["projects"]):
                 for p in payload["projects"]:
-                    if isinstance(p, dict) and isinstance(p.get("worktrees"), list) and p["worktrees"]:
-                        p["worktrees"] = p["worktrees"][: len(p["worktrees"]) // 2]
+                    if isinstance(p, dict) and isinstance(p.get("worktrees"), list) and p["worktrees"]: p["worktrees"] = p["worktrees"][: len(p["worktrees"]) // 2]
         items = payload.get(key)
         while _size() >= max_bytes and isinstance(items, list) and items:
             items = items[: max(0, len(items) // 2)]
@@ -551,35 +561,30 @@ def get_architect_view(
     active_tasks_dir = atelier_root / "handoffs" if not tasks_dir.exists() and not is_symlink_or_junction(tasks_dir) else tasks_dir
     audit_entries, audit_tokens = _collect_code_audit_entries_ro(atelier_root)
     arch_specs_tokens, arch_tasks_tokens = _dir_md_tokens(specs_dir / "archive"), _dir_md_tokens(active_tasks_dir / "archive")
-    sig_parts = [atelier.strip(), ws.strip(), atelier_root, discovery_source, reg_sig, *known_paths, _stat_token(eco_path), _stat_token(delta_path), _stat_token(projects_path), *_dir_md_tokens(specs_dir), *_dir_md_tokens(active_tasks_dir), *arch_specs_tokens, *arch_tasks_tokens, *audit_tokens]
+    proj_exists, ws_name, public_mode, hot_budgets, watches_count, projects = _read_projects_ro(projects_path, atelier_root, warnings)
+    worktree_tokens = _collect_worktrees_stat_tokens_ro(projects, atelier_root)
+    sig_parts = [atelier.strip(), ws.strip(), atelier_root, discovery_source, reg_sig, *known_paths, _stat_token(eco_path), _stat_token(delta_path), _stat_token(projects_path), *_dir_md_tokens(specs_dir), *_dir_md_tokens(active_tasks_dir), *arch_specs_tokens, *arch_tasks_tokens, *audit_tokens, *worktree_tokens]
     sig = hashlib.sha256("|".join(str(p) for p in sig_parts).encode("utf-8")).hexdigest()[:12]
     if since_signature and since_signature == sig:
         return {"changed": False, "unchanged": True, "signature": sig}
 
     audits, index_audit, index_audits = _parse_code_audits_ro(audit_entries)
 
-    proj_exists, ws_name, public_mode, hot_budgets, watches_count, projects = _read_projects_ro(projects_path, atelier_root, warnings)
     ecosystem, delta = _read_ecosystem_ro(eco_path, hot_budgets.get("ECOSYSTEM.md")), _read_delta_ro(delta_path)
     specs, tasks = _scan_flat_artifacts_ro(specs_dir, atelier_root), _scan_flat_artifacts_ro(active_tasks_dir, atelier_root)
     _enrich_projects_ro(projects, ecosystem, specs, tasks, audits, atelier_root=atelier_root)
-    cycle_phases, current_phase = _build_cycle_phases(
-        specs, tasks, delta,
-        archived_specs_count=len(arch_specs_tokens), archived_tasks_count=len(arch_tasks_tokens),
-    )
+    cycle_phases, current_phase = _build_cycle_phases(specs, tasks, delta, archived_specs_count=len(arch_specs_tokens), archived_tasks_count=len(arch_tasks_tokens))
     available = bool(atelier_root.is_dir() and (ecosystem["exists"] or proj_exists or delta["exists"] or specs or tasks or audits or index_audit is not None))
     base_payload.update({
         "signature": sig, "available": available, "workspace_name": ws_name or atelier_root.name, "public_mode": public_mode,
         "ateliers": _merge_ateliers(registry_ateliers, current_root=atelier_root, current_available=available, current_name=ws_name or atelier_root.name, current_updated_at=delta.get("date") or ecosystem.get("updated_at") or "", current_source=discovery_source),
         "ecosystem": ecosystem, "delta": delta, "hot_budgets": hot_budgets, "watches_count": watches_count, "projects": projects,
-        "specs": specs, "tasks": tasks, "waves_summary": _build_waves_summary(tasks),
-        "cycle_phases": cycle_phases, "current_phase": current_phase,
+        "specs": specs, "tasks": tasks, "waves_summary": _build_waves_summary(tasks), "cycle_phases": cycle_phases, "current_phase": current_phase,
         "archived_specs_count": len(arch_specs_tokens), "archived_tasks_count": len(arch_tasks_tokens), "audits": audits, "index_audit": index_audit, "index_audits": index_audits,
     })
     return _enforce_payload_budget(base_payload, ("audits", "tasks", "specs", "projects", "ateliers"))
 
-
 build_architect_payload = get_architect_view
-
 
 def get_health_view(*, gravity_home: Optional[Path] = None, architect_home: Optional[Path] = None) -> dict[str, Any]:
     """Return read-only SPI-1 health status for Gravity Architect."""
@@ -593,23 +598,21 @@ def get_health_view(*, gravity_home: Optional[Path] = None, architect_home: Opti
         return {"ok": True, "status": "WARN", "summary": "ateliers.json absent", "warnings": [f"Module 'architect' actif mais {reg_path} absent : lancez /gravity-architect init ou /gravity-architect sync dans votre atelier."]}
     ateliers = _load_registered_ateliers_ro(reg_path, warnings)
     if not ateliers:
-        if not warnings:
-            warnings.append(f"Module 'architect' actif mais {reg_path} ne contient aucun atelier valide : lancez /gravity-architect init ou /gravity-architect sync.")
+        if not warnings: warnings.append(f"Module 'architect' actif mais {reg_path} ne contient aucun atelier valide : lancez /gravity-architect init ou /gravity-architect sync.")
         return {"ok": True, "status": "WARN", "summary": "0 atelier valide", "warnings": warnings}
     return {"ok": True, "status": "OK", "summary": f"{len(ateliers)} atelier(s) valide(s)", "warnings": warnings}
 
 def main(argv: Optional[list[str]] = None) -> int:
     configure_utf8_stdio()
     p = argparse.ArgumentParser(description="Read-only SPI-1 Gravity Architect dashboard provider.")
-    p.add_argument("--view", choices=("architect", "health"), default="architect")
-    p.add_argument("--since-signature", default="")
-    p.add_argument("--atelier", default="")
-    p.add_argument("--ws", default="")
-    p.add_argument("--action", default="")
-    p.add_argument("--json", action="store_true")
-    p.add_argument("--gravity-home", type=Path, default=None)
-    p.add_argument("--architect-home", type=Path, default=None)
-    p.add_argument("--architect-workspace", type=Path, default=None)
+    for flags, kw in (
+        (("--view",), {"choices": ("architect", "health"), "default": "architect"}),
+        (("--since-signature",), {"default": ""}), (("--atelier",), {"default": ""}), (("--ws",), {"default": ""}),
+        (("--action",), {"default": ""}), (("--json",), {"action": "store_true"}),
+        (("--gravity-home",), {"type": Path, "default": None}), (("--architect-home",), {"type": Path, "default": None}),
+        (("--architect-workspace",), {"type": Path, "default": None}),
+    ):
+        p.add_argument(*flags, **kw)
     args = p.parse_args(argv)
     if args.action:
         sys.stdout.write(json.dumps({"ok": False, "error": f"Unsupported action for module 'architect': {args.action}"}, ensure_ascii=False) + "\n")
